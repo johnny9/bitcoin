@@ -4,15 +4,39 @@
 
 set(CMAKE_AUTOMOC ON)
 
-add_library(bitcoinqml STATIC
-  bitcoin.cpp
+option(ENABLE_TEST_AUTOMATION "Enable test automation bridge for QML UI testing" OFF)
+
+set(QML_QRC "${CMAKE_CURRENT_SOURCE_DIR}/bitcoin_qml.qrc")
+qt6_add_resources(QML_QRC_CPP ${QML_QRC})
+# See: https://bugreports.qt.io/browse/QTBUG-141858.
+get_target_property(warn_flags warn_interface INTERFACE_COMPILE_OPTIONS)
+if("-Wtrailing-whitespace=any" IN_LIST warn_flags)
+  set_source_files_properties(${QML_QRC_CPP} PROPERTIES COMPILE_OPTIONS -Wno-trailing-whitespace)
+endif()
+unset(warn_flags)
+
+file(GLOB_RECURSE QML_SOURCES
+  CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
 )
+list(FILTER QML_SOURCES EXCLUDE REGEX "/main\\.cpp$")
+list(FILTER QML_SOURCES EXCLUDE REGEX "/androidnotifier\\.(cpp|h)$")
+if(NOT ENABLE_TEST_AUTOMATION)
+  list(FILTER QML_SOURCES EXCLUDE REGEX "/test/")
+endif()
+list(APPEND QML_SOURCES ${QML_QRC_CPP})
+
+add_library(bitcoinqml STATIC ${QML_SOURCES})
 
 target_compile_definitions(bitcoinqml
   PUBLIC
     QT_NO_KEYWORDS
     QT_USE_QSTRINGBUILDER
 )
+if(ENABLE_TEST_AUTOMATION)
+  target_compile_definitions(bitcoinqml PUBLIC ENABLE_TEST_AUTOMATION)
+endif()
 
 target_include_directories(bitcoinqml
   PUBLIC
@@ -24,9 +48,14 @@ target_link_libraries(bitcoinqml
   PUBLIC
     core_interface
     bitcoin_node
+    univalue
+    Boost::headers
+    $<TARGET_NAME_IF_EXISTS:QRencode::QRencode>
     Qt6::Qml
-    Qt6::Widgets
     Qt6::Quick
+    Qt6::QuickControls2
+    Qt6::Network
+    Qt6::Widgets
 )
 
 add_executable(bitcoin-qml WIN32
@@ -43,6 +72,8 @@ target_link_libraries(bitcoin-qml
     bitcoinqml
     bitcoinqt
 )
+qt6_import_plugins(bitcoin-qml EXCLUDE_BY_TYPE qmltooling)
+qt6_import_qml_plugins(bitcoin-qml)
 
 install_binary_component(bitcoin-qml)
 if(INSTALL_MAN)
