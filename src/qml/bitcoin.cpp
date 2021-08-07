@@ -13,9 +13,11 @@
 #include <qt/guiconstants.h>
 #include <common/args.h>
 #include <qt/initexecutor.h>
+#include <util/string.h>
 #include <util/translation.h>
 
 #include <memory>
+#include <vector>
 
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
@@ -57,23 +59,44 @@ int QmlGuiMain(int argc, char* argv[])
             InitErrorMessageBox(message, {}, style);
         });
 
-    // Parse command-line options. We do this after qt in order to show an error if there are problems parsing these.
+    node::NodeContext node_context;
+
+    /// Parse command-line options. We do this after qt in order to show an error if there are problems parsing these.
+    node_context.args = &gArgs;
     SetupServerArgs(gArgs);
     SetupUIArgs(gArgs);
     std::string error;
     if (!gArgs.ParseParameters(argc, argv, error)) {
-        InitError(Untranslated(strprintf("Error parsing command line arguments: %s\n", error)));
+        InitError(Untranslated(strprintf("Cannot parse command line arguments: %s\n", error)));
         return EXIT_FAILURE;
     }
 
-    CheckDataDirOption(gArgs);
+    /// Determine availability of data directory.
+    if (!CheckDataDirOption(gArgs)) {
+        InitError(Untranslated(strprintf("Specified data directory \"%s\" does not exist.\n", gArgs.GetArg("-datadir", ""))));
+        return EXIT_FAILURE;
+    }
 
+    /// Read and parse bitcoin.conf file.
     if (!gArgs.ReadConfigFiles(error, true)) {
         InitError(Untranslated(strprintf("Cannot parse configuration file: %s\n", error)));
         return EXIT_FAILURE;
     }
 
-    SelectParams(gArgs.GetChainType());
+    /// Check for chain settings (Params() calls are only valid after this clause).
+    try {
+        SelectParams(gArgs.GetChainType());
+    } catch(std::exception &e) {
+        InitError(Untranslated(strprintf("%s\n", e.what())));
+        return EXIT_FAILURE;
+    }
+
+    /// Read and parse settings.json file.
+    std::vector<std::string> errors;
+    if (!gArgs.ReadSettingsFile(&errors)) {
+        InitError(Untranslated(strprintf("Failed loading settings file:\n%s\n", util::MakeUnorderedList(errors))));
+        return EXIT_FAILURE;
+    }
 
     // Default printtoconsole to false for the GUI. GUI programs should not
     // print to the console unnecessarily.
@@ -81,10 +104,11 @@ int QmlGuiMain(int argc, char* argv[])
     InitLogging(gArgs);
     InitParameterInteraction(gArgs);
 
-    node::NodeContext node_context;
-    node_context.args = &gArgs;
     std::unique_ptr<interfaces::Node> node = interfaces::MakeNode(node_context);
-    node->baseInitialize();
+    if (!node->baseInitialize()) {
+        // A dialog with detailed error will have been shown by InitError().
+        return EXIT_FAILURE;
+    }
 
     handler_message_box.disconnect();
 
