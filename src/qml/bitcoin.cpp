@@ -10,6 +10,7 @@
 #include <node/interface_ui.h>
 #include <noui.h>
 #include <qml/nodemodel.h>
+#include <qml/util.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
 #include <common/args.h>
@@ -20,9 +21,11 @@
 #include <memory>
 #include <vector>
 
+#include <QDebug>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickWindow>
 #include <QStringLiteral>
 #include <QUrl>
 
@@ -139,6 +142,13 @@ int QmlGuiMain(int argc, char* argv[])
     if (engine.rootObjects().isEmpty()) {
         return EXIT_FAILURE;
     }
+
+    auto window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    if (!window) {
+        return EXIT_FAILURE;
+    }
+
+    qInfo() << "Graphics API in use:" << QmlUtil::GraphicsApi(window);
 
     return qGuiApp->exec();
 }
