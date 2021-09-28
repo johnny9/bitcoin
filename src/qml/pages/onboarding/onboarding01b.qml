@@ -12,8 +12,8 @@ Page {
     background: null
     clip: true
     Layout.fillWidth: true
-    header: NavigationBar {
-        leftDetail: NavButton {
+    header: OnboardingNav {
+        navButton: NavButton {
             iconSource: "image://images/caret-left"
             text: "Back"
             onClicked: {

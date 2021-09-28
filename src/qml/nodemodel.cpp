@@ -8,6 +8,10 @@
 #include <validation.h>
 
 #include <cassert>
+#include <chrono>
+
+#include <QMetaObject>
+#include <QTimerEvent>
 
 NodeModel::NodeModel(interfaces::Node& node)
     : m_node{node}
@@ -44,6 +48,9 @@ void NodeModel::ConnectToBlockTipSignal()
     assert(!m_handler_notify_block_tip);
     m_handler_notify_block_tip = m_node.handleNotifyBlockTip(
         [this](SynchronizationState state, interfaces::BlockTip tip, double verification_progress) {
-            setBlockTipHeight(tip.block_height);
+            QMetaObject::invokeMethod(this, [=] {
+                setBlockTipHeight(tip.block_height);
+                setVerificationProgress(verification_progress);
+            });
         });
 }

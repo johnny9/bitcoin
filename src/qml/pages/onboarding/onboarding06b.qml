@@ -12,8 +12,9 @@ Page {
     background: null
     Layout.fillWidth: true
     clip: true
-    header: NavigationBar {
-        rightDetail: NavButton {
+    header: OnboardingNav {
+        alignLeft: false
+        navButton: NavButton {
             text: "Done"
             onClicked: {
                 connections.decrementCurrentIndex()
