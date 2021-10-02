@@ -10,6 +10,7 @@
 #include <init.h>
 #include <interfaces/init.h>
 #include <interfaces/node.h>
+#include <logging.h>
 #include <node/interface_ui.h>
 #include <noui.h>
 #include <qml/imageprovider.h>
@@ -32,8 +33,12 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
-#include <QStringLiteral>
+#include <QString>
 #include <QUrl>
+
+QT_BEGIN_NAMESPACE
+class QMessageLogContext;
+QT_END_NAMESPACE
 
 #if defined(QT_STATICPLUGIN)
 #include <QtPlugin>
@@ -68,6 +73,17 @@ bool InitErrorMessageBox(
     }
     qGuiApp->exec();
     return false;
+}
+
+/* qDebug() message handler --> debug.log */
+void DebugMessageHandler(QtMsgType type, const QMessageLogContext& context, const QString& msg)
+{
+    Q_UNUSED(context);
+    if (type == QtDebugMsg) {
+        LogDebug(BCLog::QT, "GUI: %s\n", msg.toStdString());
+    } else {
+        LogInfo("GUI: %s", msg.toStdString());
+    }
 }
 } // namespace
 
@@ -173,6 +189,9 @@ int QmlGuiMain(int argc, char* argv[])
     if (!window) {
         return EXIT_FAILURE;
     }
+
+    // Install qDebug() message handler to route to debug.log
+    qInstallMessageHandler(DebugMessageHandler);
 
     qInfo() << "Graphics API in use:" << QmlUtil::GraphicsApi(window);
 
