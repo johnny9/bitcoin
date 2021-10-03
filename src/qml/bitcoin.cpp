@@ -4,18 +4,20 @@
 
 #include <qml/bitcoin.h>
 
+#include <common/args.h>
+#include <common/system.h>
 #include <init.h>
+#include <interfaces/init.h>
 #include <interfaces/node.h>
-#include <node/context.h>
 #include <node/interface_ui.h>
 #include <noui.h>
 #include <qml/nodemodel.h>
 #include <qml/util.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
-#include <common/args.h>
 #include <qt/initexecutor.h>
 #include <util/string.h>
+#include <util/threadnames.h>
 #include <util/translation.h>
 
 #include <memory>
@@ -66,10 +68,12 @@ int QmlGuiMain(int argc, char* argv[])
             InitErrorMessageBox(message, {}, style);
         });
 
-    node::NodeContext node_context;
+    std::unique_ptr<interfaces::Init> init = interfaces::MakeGuiInit(argc, argv);
+
+    SetupEnvironment();
+    util::ThreadSetInternalName("main");
 
     /// Parse command-line options. We do this after qt in order to show an error if there are problems parsing these.
-    node_context.args = &gArgs;
     SetupServerArgs(gArgs);
     SetupUIArgs(gArgs);
     std::string error;
@@ -113,7 +117,7 @@ int QmlGuiMain(int argc, char* argv[])
 
     GUIUtil::LogQtInfo();
 
-    std::unique_ptr<interfaces::Node> node = interfaces::MakeNode(node_context);
+    std::unique_ptr<interfaces::Node> node = init->makeNode();
     if (!node->baseInitialize()) {
         // A dialog with detailed error will have been shown by InitError().
         return EXIT_FAILURE;
