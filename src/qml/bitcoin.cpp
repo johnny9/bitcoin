@@ -23,6 +23,7 @@
 #include <util/threadnames.h>
 #include <util/translation.h>
 
+#include <cassert>
 #include <memory>
 #include <vector>
 
