@@ -5,8 +5,7 @@
 import QtQuick 2.12
 import QtQuick.Controls 2.12
 import QtQuick.Layouts 1.15
-import "../components" as BitcoinCoreComponents
-
+import "../components"
 
 ApplicationWindow {
     id: appWindow
@@ -18,7 +17,16 @@ ApplicationWindow {
 
     Component.onCompleted: nodeModel.startNodeInitializionThread();
 
-    ColumnLayout {
+    Image {
+        id: appLogo
+        anchors.horizontalCenter: parent.horizontalCenter
+        source: "image://images/app"
+        sourceSize.width: 128
+        sourceSize.height: 128
+    }
+
+    BlockCounter {
+        id: blockCounter
         anchors.centerIn: parent
         spacing: 15
         width: 400
