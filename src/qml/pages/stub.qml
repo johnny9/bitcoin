@@ -13,7 +13,9 @@ ApplicationWindow {
     title: "Bitcoin Core TnG"
     minimumWidth: 750
     minimumHeight: 450
-    color: "black"
+    background: Rectangle {
+        color: "black"
+    }
     visible: true
 
     Component.onCompleted: nodeModel.startNodeInitializionThread();
@@ -29,6 +31,7 @@ ApplicationWindow {
     BitcoinCoreComponents.BlockCounter {
         id: blockCounter
         anchors.centerIn: parent
+        height: parent.height / 3
         blockHeight: nodeModel.blockTipHeight
     }
 }
