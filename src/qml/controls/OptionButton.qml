@@ -30,25 +30,38 @@ Button {
     }
     contentItem: ColumnLayout {
         spacing: 3
-        Label {
-            Layout.fillWidth: true
-            Layout.preferredWidth: 0
-            font.family: "Inter"
-            font.styleName: "Regular"
-            font.pointSize: 18
-            color: "white"
-            text: button.text
-            wrapMode: Text.WordWrap
-        }
-        Label {
-            Layout.fillWidth: true
-            Layout.preferredWidth: 0
-            font.family: "Inter"
-            font.styleName: "Regular"
-            font.pixelSize: 15
-            color: "#DEDEDE"
-            text: button.description
-            wrapMode: Text.WordWrap
+        ColumnLayout {
+            spacing: 3
+            Header {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                center: false
+                header: button.text
+                headerSize: 18
+                headerMargin: 0
+                description: button.description
+                descriptionSize: 15
+                descriptionMargin: 0
+            }
+            Loader {
+                Layout.topMargin: 2
+                active: button.recommended
+                visible: active
+                sourceComponent: Label {
+                    background: Rectangle {
+                        color: "white"
+                        radius: 3
+                    }
+                    font.styleName: "Regular"
+                    font.pixelSize: 13
+                    topPadding: 3
+                    rightPadding: 7
+                    bottomPadding: 4
+                    leftPadding: 7
+                    color: "black"
+                    text: qsTr("Recommended")
+                }
+            }
         }
         Loader {
             Layout.topMargin: 2
