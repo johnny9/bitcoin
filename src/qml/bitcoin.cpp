@@ -34,10 +34,6 @@
 #include <QStyleHints>
 #include <QUrl>
 
-QT_BEGIN_NAMESPACE
-class QMessageLogContext;
-QT_END_NAMESPACE
-
 #if defined(QT_STATICPLUGIN)
 #include <QtPlugin>
 Q_IMPORT_PLUGIN(QtQmlPlugin)
