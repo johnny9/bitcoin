@@ -92,6 +92,7 @@ void DebugMessageHandler(QtMsgType type, const QMessageLogContext& context, cons
 int QmlGuiMain(int argc, char* argv[])
 {
     Q_INIT_RESOURCE(bitcoin_qml);
+    qRegisterMetaType<interfaces::BlockAndHeaderTipInfo>("interfaces::BlockAndHeaderTipInfo");
 
     QGuiApplication::styleHints()->setTabFocusBehavior(Qt::TabFocusAllControls);
     QGuiApplication app(argc, argv);
