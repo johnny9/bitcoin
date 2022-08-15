@@ -16,22 +16,14 @@ ColumnLayout {
         Layout.fillWidth: true
         ButtonGroup.group: group
         text: qsTr("Reduce storage")
-        description: qsTr("Uses about 2GB.")
+        description: qsTr("Uses about 2GB. For simple wallet use.")
         recommended: true
         checked: true
-        detail: ProgressIndicator {
-            implicitWidth: 75
-            progress: 0.25
-        }
     }
     OptionButton {
         Layout.fillWidth: true
         ButtonGroup.group: group
-        text: qsTr("Default")
-        description: qsTr("Uses about 423GB.")
-        detail: ProgressIndicator {
-            implicitWidth: 75
-            progress: 0.8
-        }
+        text: qsTr("Store all data")
+        description: qsTr("Uses about 550GB. Support the network.")
     }
 }
