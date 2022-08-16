@@ -4,12 +4,35 @@
 
 import QtQuick 2.15
 import QtQuick.Controls 2.15
+import QtQuick.Layouts 1.15
+import "../controls"
 
-MessageDialog {
-    id: messageDialog
-    title: "Bitcoin Core TnG"
-    icon: StandardIcon.Critical
-    text: message
-    onAccepted: Qt.quit()
-    Component.onCompleted: visible = true
+ApplicationWindow {
+    id: root
+    visible: true
+    title: "Bitcoin Core App"
+    minimumWidth: 500
+    minimumHeight: 250
+    color: Theme.color.background
+    ColumnLayout {
+        spacing: 30
+        anchors.top: parent.top
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: 340
+
+        Header {
+            Layout.topMargin: 30
+            Layout.fillWidth: true
+            bold: true
+            header: qsTr("There was an issue starting up.")
+            headerSize: 21
+            description: message
+            descriptionMargin: 3
+        }
+        OutlineButton {
+            Layout.alignment: Qt.AlignCenter
+            text: qsTr("Close")
+            onClicked: Qt.quit()
+        }
+    }
 }
