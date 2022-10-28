@@ -11,15 +11,16 @@ Page {
     background: null
     clip: true
     Layout.fillWidth: true
-    header: OnboardingNav {
-        navButton: NavButton {
+    header: NavigationBar {
+        leftDetail: NavButton {
             iconSource: "image://images/caret-left"
             text: "Back"
             onClicked: swipeView.currentIndex -= 1
         }
     }
     OnboardingInfo {
-        anchors.top: parent.top
+        height: parent.height
+        width: Math.min(parent.width, 600)
         anchors.horizontalCenter: parent.horizontalCenter
         banner: Image {
             source: Theme.image.blocktime

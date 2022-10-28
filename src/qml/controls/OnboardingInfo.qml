@@ -5,8 +5,9 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import org.bitcoincore.qt 1.0
 
-Control {
+Item {
     id: root
     property alias banner: banner_loader.sourceComponent
     required property string buttonText
@@ -25,7 +26,10 @@ Control {
 
     implicitWidth: 600
 
-    contentItem: ColumnLayout {
+    ColumnLayout {
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: parent.width
+        id: information
         spacing: 0
         Loader {
             id: banner_loader
@@ -37,6 +41,8 @@ Control {
         }
         Header {
             Layout.fillWidth: true
+            Layout.leftMargin: 20
+            Layout.rightMargin: 20
             bold: root.bold
             center: root.center
             header: root.header
@@ -49,11 +55,41 @@ Control {
             subtextMargin: root.subtextMargin
             subtextSize: root.subtextSize
         }
-        ContinueButton {
-            Layout.alignment: Qt.AlignCenter
-            Layout.topMargin: 40
-            text: root.buttonText
-            onClicked: swipeView.incrementCurrentIndex()
-        }
     }
+    ContinueButton {
+        id: continueButton
+        anchors.topMargin: 40
+        anchors.bottomMargin: 60
+        anchors.leftMargin: 20
+        anchors.rightMargin: 20
+        text: root.buttonText
+        onClicked: swipeView.incrementCurrentIndex()
+    }
+
+    state: AppMode.state
+
+    states: [
+        State {
+            name: "MOBILE"
+            AnchorChanges {
+                target: continueButton
+                anchors.top: undefined
+                anchors.bottom: continueButton.parent.bottom
+                anchors.right: continueButton.parent.right
+                anchors.left: continueButton.parent.left
+                anchors.horizontalCenter: undefined
+            }
+        },
+        State {
+            name: "DESKTOP"
+            AnchorChanges {
+                target: continueButton
+                anchors.top: information.bottom
+                anchors.bottom: undefined
+                anchors.left: undefined
+                anchors.right: undefined
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+        }
+    ]
 }
