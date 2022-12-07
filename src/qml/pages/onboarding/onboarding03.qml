@@ -7,20 +7,29 @@ import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 import "../../controls"
 
-InformationPage {
+Page {
+    background: null
+    clip: true
     Layout.fillWidth: true
-    navLeftDetail: NavButton {
-        iconSource: "image://images/caret-left"
-        text: qsTr("Back")
-        onClicked: swipeView.decrementCurrentIndex()
+    header: NavigationBar {
+        leftDetail: NavButton {
+            iconSource: "image://images/caret-left"
+            text: "Back"
+            onClicked: swipeView.currentIndex -= 1
+        }
     }
-    bannerItem: Image {
-        source: Theme.image.blocktime
-        sourceSize.width: 200
-        sourceSize.height: 200
+    OnboardingInfo {
+        height: parent.height
+        width: Math.min(parent.width, 600)
+        anchors.horizontalCenter: parent.horizontalCenter
+        bannerItem: Image {
+            source: Theme.image.blocktime
+            sourceSize.width: 200
+            sourceSize.height: 200
+        }
+        bold: true
+        header: qsTr("The block clock")
+        description: qsTr("The Bitcoin network targets a new block every\n10 minutes. Sometimes it's faster and sometimes slower.\n\nThe block clock indicates each block on a dial\nthat represents the current day.")
+        buttonText: "Next"
     }
-    bold: true
-    headerText: qsTr("The block clock")
-    description: qsTr("The Bitcoin network targets a new block every\n10 minutes. Sometimes it's faster and sometimes slower.\n\nThe block clock indicates each block on a dial\nthat represents the current day.")
-    buttonText: qsTr("Next")
 }
