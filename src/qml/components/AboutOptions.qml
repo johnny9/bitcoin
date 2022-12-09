@@ -56,8 +56,7 @@ ColumnLayout {
             icon.width: 18
             background: null
             onClicked: {
-                introductions.incrementCurrentIndex()
-                swipeView.inSubPage = true
+                aboutSwipe.incrementCurrentIndex()
             }
         }
     }
