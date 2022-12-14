@@ -12,7 +12,6 @@ Button {
     id: button
     padding: 15
     checkable: true
-    property alias detail: detail_loader.sourceComponent
     implicitWidth: 450
     background: Rectangle {
         border.width: 1
@@ -66,22 +65,15 @@ Button {
             }
         }
         Loader {
-            Layout.topMargin: 2
-            active: button.recommended
-            visible: active
-            sourceComponent: Label {
-                background: Rectangle {
-                    color: "white"
-                    radius: 3
-                }
-                font.styleName: "Regular"
-                font.pixelSize: 13
-                topPadding: 3
-                rightPadding: 7
-                bottomPadding: 4
-                leftPadding: 7
-                color: "black"
-                text: qsTr("Recommended")
+            id: detail_loader
+            visible: button.checked
+            active: true
+            sourceComponent: Button {
+                icon.source: "image://images/check"
+                icon.color: Theme.color.neutral9
+                icon.height: 24
+                icon.width: 24
+                background: null
             }
         }
     }
