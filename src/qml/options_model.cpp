@@ -8,6 +8,7 @@
 #include <common/settings.h>
 #include <common/system.h>
 #include <interfaces/node.h>
+#include <mapport.h>
 #include <net.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
@@ -19,6 +20,7 @@ OptionsQmlModel::OptionsQmlModel(interfaces::Node& node)
     : m_node{node}
 {
     m_listen = SettingToBool(m_node.getPersistentSetting("listen"), DEFAULT_LISTEN);
+    m_natpmp = SettingToBool(m_node.getPersistentSetting("natpmp"), DEFAULT_NATPMP);
     int64_t prune_value{SettingTo<int64_t>(m_node.getPersistentSetting("prune"), 0)};
     m_prune = (prune_value > 1);
     m_prune_size_gb = m_prune ? PruneMiBtoGB(prune_value) : DEFAULT_PRUNE_TARGET_GB;
@@ -30,6 +32,15 @@ void OptionsQmlModel::setListen(bool new_listen)
         m_listen = new_listen;
         m_node.updateRwSetting("listen", new_listen);
         Q_EMIT listenChanged(new_listen);
+    }
+}
+
+void OptionsQmlModel::setNatpmp(bool new_natpmp)
+{
+    if (new_natpmp != m_natpmp) {
+        m_natpmp = new_natpmp;
+        m_node.updateRwSetting("natpmp", new_natpmp);
+        Q_EMIT natpmpChanged(new_natpmp);
     }
 }
 
