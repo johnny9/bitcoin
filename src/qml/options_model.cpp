@@ -8,6 +8,7 @@
 #include <common/settings.h>
 #include <common/system.h>
 #include <interfaces/node.h>
+#include <net.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
 #include <univalue.h>
@@ -17,9 +18,19 @@
 OptionsQmlModel::OptionsQmlModel(interfaces::Node& node)
     : m_node{node}
 {
+    m_listen = SettingToBool(m_node.getPersistentSetting("listen"), DEFAULT_LISTEN);
     int64_t prune_value{SettingTo<int64_t>(m_node.getPersistentSetting("prune"), 0)};
     m_prune = (prune_value > 1);
     m_prune_size_gb = m_prune ? PruneMiBtoGB(prune_value) : DEFAULT_PRUNE_TARGET_GB;
+}
+
+void OptionsQmlModel::setListen(bool new_listen)
+{
+    if (new_listen != m_listen) {
+        m_listen = new_listen;
+        m_node.updateRwSetting("listen", new_listen);
+        Q_EMIT listenChanged(new_listen);
+    }
 }
 
 void OptionsQmlModel::setPrune(bool new_prune)
