@@ -10,6 +10,7 @@
 #include <interfaces/node.h>
 #include <mapport.h>
 #include <net.h>
+#include <node/caches.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
 #include <univalue.h>
@@ -22,9 +23,19 @@ OptionsQmlModel::OptionsQmlModel(interfaces::Node& node)
     m_listen = SettingToBool(m_node.getPersistentSetting("listen"), DEFAULT_LISTEN);
     m_natpmp = SettingToBool(m_node.getPersistentSetting("natpmp"), DEFAULT_NATPMP);
     m_server = SettingToBool(m_node.getPersistentSetting("server"), false);
+    m_dbcache_size_mib = SettingTo<int64_t>(m_node.getPersistentSetting("dbcache"), node::GetDefaultDBCache() >> 20);
     int64_t prune_value{SettingTo<int64_t>(m_node.getPersistentSetting("prune"), 0)};
     m_prune = (prune_value > 1);
     m_prune_size_gb = m_prune ? PruneMiBtoGB(prune_value) : DEFAULT_PRUNE_TARGET_GB;
+}
+
+void OptionsQmlModel::setDbcacheSizeMiB(int new_dbcache_size_mib)
+{
+    if (new_dbcache_size_mib != m_dbcache_size_mib) {
+        m_dbcache_size_mib = new_dbcache_size_mib;
+        m_node.updateRwSetting("dbcache", new_dbcache_size_mib);
+        Q_EMIT dbcacheSizeMiBChanged(new_dbcache_size_mib);
+    }
 }
 
 void OptionsQmlModel::setListen(bool new_listen)
