@@ -11,6 +11,7 @@
 #include <mapport.h>
 #include <net.h>
 #include <node/caches.h>
+#include <node/chainstatemanager_args.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
 #include <univalue.h>
@@ -27,6 +28,8 @@ OptionsQmlModel::OptionsQmlModel(interfaces::Node& node)
     int64_t prune_value{SettingTo<int64_t>(m_node.getPersistentSetting("prune"), 0)};
     m_prune = (prune_value > 1);
     m_prune_size_gb = m_prune ? PruneMiBtoGB(prune_value) : DEFAULT_PRUNE_TARGET_GB;
+
+    m_script_threads = SettingTo<int64_t>(m_node.getPersistentSetting("par"), DEFAULT_SCRIPTCHECK_THREADS);
 }
 
 void OptionsQmlModel::setDbcacheSizeMiB(int new_dbcache_size_mib)
@@ -71,6 +74,15 @@ void OptionsQmlModel::setPruneSizeGB(int new_prune_size_gb)
         m_prune_size_gb = new_prune_size_gb;
         m_node.updateRwSetting("prune", pruneSetting());
         Q_EMIT pruneSizeGBChanged(new_prune_size_gb);
+    }
+}
+
+void OptionsQmlModel::setScriptThreads(int new_script_threads)
+{
+    if (new_script_threads != m_script_threads) {
+        m_script_threads = new_script_threads;
+        m_node.updateRwSetting("par", new_script_threads);
+        Q_EMIT scriptThreadsChanged(new_script_threads);
     }
 }
 
