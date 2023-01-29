@@ -27,6 +27,23 @@ void NodeModel::setBlockTipHeight(int new_height)
     }
 }
 
+void NodeModel::setVerificationProgress(double new_progress)
+{
+    if (new_progress != m_verification_progress) {
+        m_verification_progress = new_progress;
+        Q_EMIT verificationProgressChanged();
+    }
+}
+
+void NodeModel::setPause(bool new_pause)
+{
+    if(m_pause != new_pause) {
+        m_pause = new_pause;
+        m_node.setNetworkActive(!new_pause);
+        Q_EMIT pauseChanged(new_pause);
+    }
+}
+
 void NodeModel::startNodeInitializionThread()
 {
     Q_EMIT requestedInitialize();

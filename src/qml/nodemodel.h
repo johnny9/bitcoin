@@ -21,12 +21,18 @@ class NodeModel : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(int blockTipHeight READ blockTipHeight NOTIFY blockTipHeightChanged)
+    Q_PROPERTY(double verificationProgress READ verificationProgress NOTIFY verificationProgressChanged)
+    Q_PROPERTY(bool pause READ pause WRITE setPause NOTIFY pauseChanged)
 
 public:
     explicit NodeModel(interfaces::Node& node);
 
     int blockTipHeight() const { return m_block_tip_height; }
     void setBlockTipHeight(int new_height);
+    double verificationProgress() const { return m_verification_progress; }
+    void setVerificationProgress(double new_progress);
+    bool pause() const { return m_pause; }
+    void setPause(bool new_pause);
 
     Q_INVOKABLE void startNodeInitializionThread();
     void startNodeShutdown();
@@ -38,10 +44,19 @@ Q_SIGNALS:
     void blockTipHeightChanged();
     void requestedInitialize();
     void requestedShutdown();
+    void verificationProgressChanged();
+    void pauseChanged(bool new_pause);
+
+protected:
+    void timerEvent(QTimerEvent* event) override;
 
 private:
     // Properties that are exposed to QML.
     int m_block_tip_height{0};
+    double m_verification_progress{0.0};
+    bool m_pause{false};
+
+    int m_shutdown_polling_timer_id{0};
 
     interfaces::Node& m_node;
     std::unique_ptr<interfaces::Handler> m_handler_notify_block_tip;
