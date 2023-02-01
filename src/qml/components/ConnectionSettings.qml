@@ -17,11 +17,19 @@ ColumnLayout {
             checked: optionsModel.listen
             onToggled: optionsModel.listen = checked
         }
+        onClicked: {
+          loadedItem.toggle()
+          loadedItem.toggled()
+        }
     }
     Setting {
         Layout.fillWidth: true
         header: qsTr("Map port using UPnP")
         actionItem: OptionSwitch {}
+        onClicked: {
+          loadedItem.toggle()
+          loadedItem.toggled()
+        }
     }
     Setting {
         Layout.fillWidth: true
@@ -30,6 +38,10 @@ ColumnLayout {
             checked: optionsModel.natpmp
             onToggled: optionsModel.natpmp = checked
         }
+        onClicked: {
+          loadedItem.toggle()
+          loadedItem.toggled()
+        }
     }
     Setting {
         Layout.fillWidth: true
@@ -37,6 +49,10 @@ ColumnLayout {
         actionItem: OptionSwitch {
             checked: optionsModel.server
             onToggled: optionsModel.server = checked
+        }
+        onClicked: {
+          loadedItem.toggle()
+          loadedItem.toggled()
         }
     }
     Setting {
