@@ -647,10 +647,6 @@ wallet::ImportDescriptorResult CWallet::ImportDescriptor(const std::string& desc
         }
         parsed_desc->ExpandPrivate(0, keys, expand_keys);
 
-        for (const auto& w : parsed_desc->Warnings()) {
-            result.warnings.push_back(w);
-        }
-
         // Check if all private keys are provided
         bool have_all_privkeys = !expand_keys.keys.empty();
         for (const auto& entry : expand_keys.origins) {
