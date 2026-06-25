@@ -11,6 +11,12 @@
 #include <memory>
 
 #include <QObject>
+#include <QPair>
+#include <QVector>
+
+QT_BEGIN_NAMESPACE
+class QTimerEvent;
+QT_END_NAMESPACE
 
 namespace interfaces {
 class Node;
@@ -39,6 +45,8 @@ public:
 
     Q_INVOKABLE void startNodeInitializionThread();
     void startNodeShutdown();
+    void startShutdownPolling();
+    void stopShutdownPolling();
 
 public Q_SLOTS:
     void initializeResult(bool success, interfaces::BlockAndHeaderTipInfo tip_info);

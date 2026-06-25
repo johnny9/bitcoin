@@ -9,7 +9,6 @@
 #include <interfaces/chain.h>
 #include <interfaces/init.h>
 #include <interfaces/node.h>
-#include <logging.h>
 #include <node/interface_ui.h>
 #include <noui.h>
 #include <qml/appmode.h>
@@ -21,21 +20,27 @@
 #include <qml/util.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
+#include <common/args.h>
+#include <common/system.h>
 #include <qt/initexecutor.h>
 #include <qt/networkstyle.h>
-#include <util/system.h>
+#include <util/log.h>
+#include <util/string.h>
+#include <util/threadnames.h>
 #include <util/translation.h>
 
-#include <boost/signals2/connection.hpp>
 #include <cassert>
 #include <memory>
+#include <vector>
 
 #include <QDebug>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QScopedPointer>
 #include <QString>
+#include <QStringLiteral>
 #include <QStyleHints>
 #include <QUrl>
 
@@ -83,9 +88,9 @@ void DebugMessageHandler(QtMsgType type, const QMessageLogContext& context, cons
 {
     Q_UNUSED(context);
     if (type == QtDebugMsg) {
-        LogPrint(BCLog::QT, "GUI: %s\n", msg.toStdString());
+        LogDebug(BCLog::QT, "GUI: %s\n", msg.toStdString());
     } else {
-        LogPrintf("GUI: %s\n", msg.toStdString());
+        LogInfo("GUI: %s", msg.toStdString());
     }
 }
 } // namespace
@@ -105,7 +110,10 @@ int QmlGuiMain(int argc, char* argv[])
     QGuiApplication::styleHints()->setTabFocusBehavior(Qt::TabFocusAllControls);
     QGuiApplication app(argc, argv);
 
-    auto handler_message_box = ::uiInterface.ThreadSafeMessageBox_connect(InitErrorMessageBox);
+    auto handler_message_box = ::uiInterface.ThreadSafeMessageBox.connect(
+        [](const bilingual_str& message, unsigned int style) {
+            InitErrorMessageBox(message, {}, style);
+        });
 
     std::unique_ptr<interfaces::Init> init = interfaces::MakeGuiInit(argc, argv);
 
@@ -117,33 +125,34 @@ int QmlGuiMain(int argc, char* argv[])
     SetupUIArgs(gArgs);
     std::string error;
     if (!gArgs.ParseParameters(argc, argv, error)) {
-        InitError(strprintf(Untranslated("Cannot parse command line arguments: %s\n"), error));
+        InitError(Untranslated(strprintf("Cannot parse command line arguments: %s\n", error)));
         return EXIT_FAILURE;
     }
 
     /// Determine availability of data directory.
-    if (!CheckDataDirOption()) {
-        InitError(strprintf(Untranslated("Specified data directory \"%s\" does not exist.\n"), gArgs.GetArg("-datadir", "")));
+    if (!CheckDataDirOption(gArgs)) {
+        InitError(Untranslated(strprintf("Specified data directory \"%s\" does not exist.\n", gArgs.GetArg("-datadir", ""))));
         return EXIT_FAILURE;
     }
 
     /// Read and parse bitcoin.conf file.
     if (!gArgs.ReadConfigFiles(error, true)) {
-        InitError(strprintf(Untranslated("Cannot parse configuration file: %s\n"), error));
+        InitError(Untranslated(strprintf("Cannot parse configuration file: %s\n", error)));
         return EXIT_FAILURE;
     }
 
     /// Check for chain settings (Params() calls are only valid after this clause).
     try {
-        SelectParams(gArgs.GetChainName());
+        SelectParams(gArgs.GetChainType());
     } catch(std::exception &e) {
         InitError(Untranslated(strprintf("%s\n", e.what())));
         return EXIT_FAILURE;
     }
 
     /// Read and parse settings.json file.
-    if (!gArgs.InitSettings(error)) {
-        InitError(Untranslated(error));
+    std::vector<std::string> errors;
+    if (!gArgs.ReadSettingsFile(&errors)) {
+        InitError(Untranslated(strprintf("Failed loading settings file:\n%s\n", util::MakeUnorderedList(errors))));
         return EXIT_FAILURE;
     }
 
@@ -152,8 +161,6 @@ int QmlGuiMain(int argc, char* argv[])
     gArgs.SoftSetBoolArg("-printtoconsole", false);
     InitLogging(gArgs);
     InitParameterInteraction(gArgs);
-
-    GUIUtil::LogQtInfo();
 
     std::unique_ptr<interfaces::Node> node = init->makeNode();
     std::unique_ptr<interfaces::Chain> chain = init->makeChain();
@@ -188,7 +195,7 @@ int QmlGuiMain(int argc, char* argv[])
 
     QQmlApplicationEngine engine;
 
-    QScopedPointer<const NetworkStyle> network_style{NetworkStyle::instantiate(Params().NetworkIDString())};
+    QScopedPointer<const NetworkStyle> network_style{NetworkStyle::instantiate(Params().GetChainType())};
     assert(!network_style.isNull());
     engine.addImageProvider(QStringLiteral("images"), new ImageProvider{network_style.data()});
 

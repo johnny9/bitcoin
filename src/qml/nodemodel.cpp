@@ -14,6 +14,8 @@
 #include <QMetaObject>
 #include <QTimerEvent>
 
+using namespace std::chrono_literals;
+
 NodeModel::NodeModel(interfaces::Node& node)
     : m_node{node}
 {
@@ -103,17 +105,26 @@ void NodeModel::initializeResult([[maybe_unused]] bool success, interfaces::Bloc
 
 void NodeModel::startShutdownPolling()
 {
+    if (m_shutdown_polling_timer_id != 0) {
+        return;
+    }
     m_shutdown_polling_timer_id = startTimer(200ms);
 }
 
 void NodeModel::stopShutdownPolling()
 {
+    if (m_shutdown_polling_timer_id == 0) {
+        return;
+    }
     killTimer(m_shutdown_polling_timer_id);
+    m_shutdown_polling_timer_id = 0;
 }
 
 void NodeModel::timerEvent(QTimerEvent* event)
 {
-    Q_UNUSED(event)
+    if (event->timerId() != m_shutdown_polling_timer_id) {
+        return;
+    }
     if (m_node.shutdownRequested()) {
         stopShutdownPolling();
         Q_EMIT requestedShutdown();
@@ -124,12 +135,12 @@ void NodeModel::ConnectToBlockTipSignal()
 {
     assert(!m_handler_notify_block_tip);
     m_handler_notify_block_tip = m_node.handleNotifyBlockTip(
-        [this](SynchronizationState state, interfaces::BlockTip tip, double verification_progress) {
-            QMetaObject::invokeMethod(this, [=] {
-                setBlockTipHeight(tip.block_height);
+        [this](SynchronizationState, interfaces::BlockTip tip, double verification_progress) {
+            QMetaObject::invokeMethod(this, [this, block_height = tip.block_height, block_time = tip.block_time, verification_progress] {
+                setBlockTipHeight(block_height);
                 setVerificationProgress(verification_progress);
 
-                Q_EMIT setTimeRatioList(tip.block_time);
-            });
+                Q_EMIT setTimeRatioList(block_time);
+            }, Qt::QueuedConnection);
         });
 }
