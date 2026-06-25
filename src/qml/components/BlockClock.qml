@@ -20,7 +20,6 @@ Item {
     property alias header: mainText.text
     property alias headerSize: mainText.font.pixelSize
     property alias subText: subText.text
-    property int headerSize: 32
     property bool synced: nodeModel.verificationProgress > 0.999
     property bool paused: false
     property bool conns: true

@@ -4,21 +4,45 @@
 
 #include <qml/options_model.h>
 
+#include <common/args.h>
+#include <common/settings.h>
+#include <common/system.h>
 #include <interfaces/node.h>
+#include <mapport.h>
+#include <net.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
 #include <univalue.h>
-#include <util/settings.h>
-#include <util/system.h>
 
 #include <cassert>
 
 OptionsQmlModel::OptionsQmlModel(interfaces::Node& node)
     : m_node{node}
 {
-    int64_t prune_value{SettingToInt(m_node.getPersistentSetting("prune"), 0)};
+    m_listen = SettingToBool(m_node.getPersistentSetting("listen"), DEFAULT_LISTEN);
+    m_natpmp = SettingToBool(m_node.getPersistentSetting("natpmp"), DEFAULT_NATPMP);
+    m_server = SettingToBool(m_node.getPersistentSetting("server"), false);
+    int64_t prune_value{SettingTo<int64_t>(m_node.getPersistentSetting("prune"), 0)};
     m_prune = (prune_value > 1);
     m_prune_size_gb = m_prune ? PruneMiBtoGB(prune_value) : DEFAULT_PRUNE_TARGET_GB;
+}
+
+void OptionsQmlModel::setListen(bool new_listen)
+{
+    if (new_listen != m_listen) {
+        m_listen = new_listen;
+        m_node.updateRwSetting("listen", new_listen);
+        Q_EMIT listenChanged(new_listen);
+    }
+}
+
+void OptionsQmlModel::setNatpmp(bool new_natpmp)
+{
+    if (new_natpmp != m_natpmp) {
+        m_natpmp = new_natpmp;
+        m_node.updateRwSetting("natpmp", new_natpmp);
+        Q_EMIT natpmpChanged(new_natpmp);
+    }
 }
 
 void OptionsQmlModel::setPrune(bool new_prune)
@@ -39,7 +63,16 @@ void OptionsQmlModel::setPruneSizeGB(int new_prune_size_gb)
     }
 }
 
-util::SettingsValue OptionsQmlModel::pruneSetting() const
+void OptionsQmlModel::setServer(bool new_server)
+{
+    if (new_server != m_server) {
+        m_server = new_server;
+        m_node.updateRwSetting("server", new_server);
+        Q_EMIT serverChanged(new_server);
+    }
+}
+
+common::SettingsValue OptionsQmlModel::pruneSetting() const
 {
     assert(!m_prune || m_prune_size_gb >= 1);
     return m_prune ? PruneGBtoMiB(m_prune_size_gb) : 0;

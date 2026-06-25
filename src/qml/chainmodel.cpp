@@ -9,6 +9,8 @@
 #include <QTime>
 #include <interfaces/chain.h>
 
+using interfaces::FoundBlock;
+
 ChainModel::ChainModel(interfaces::Chain& chain)
     : m_chain{chain}
 {
@@ -55,9 +57,14 @@ void ChainModel::setTimeRatioListInitial()
     m_time_ratio_list.push_back(double(QDateTime::currentSecsSinceEpoch() - time_at_meridian) / SECS_IN_12_HOURS);
     m_time_ratio_list.push_back(0);
 
+    if (!m_chain.getHeight()) {
+        Q_EMIT timeRatioListChanged();
+        return;
+    }
+
     int first_block_height;
     int active_chain_height = m_chain.getHeight().value();
-    bool success = m_chain.findFirstBlockWithTimeAndHeight(/*min_time=*/time_at_meridian, /*min_height=*/0, interfaces::FoundBlock().height(first_block_height));
+    bool success = m_chain.findFirstBlockWithTimeAndHeight(/*min_time=*/time_at_meridian, /*min_height=*/0, FoundBlock().height(first_block_height));
 
     if (!success) {
         Q_EMIT timeRatioListChanged();
@@ -65,7 +72,12 @@ void ChainModel::setTimeRatioListInitial()
     }
 
     for (int height = first_block_height; height < active_chain_height + 1; height++) {
-        m_time_ratio_list.push_back(double(m_chain.getBlockTime(height) - time_at_meridian) / SECS_IN_12_HOURS);
+        uint256 block_hash{m_chain.getBlockHash(height)};
+        int64_t block_time;
+        if (!m_chain.findBlock(block_hash, FoundBlock().time(block_time))) {
+            continue;
+        }
+        m_time_ratio_list.push_back(double(block_time - time_at_meridian) / SECS_IN_12_HOURS);
     }
 
     Q_EMIT timeRatioListChanged();
@@ -76,7 +88,7 @@ void ChainModel::setCurrentTimeRatio()
     int secs_since_meridian = (QTime::currentTime().msecsSinceStartOfDay() / 1000) % SECS_IN_12_HOURS;
     double current_time_ratio = double(secs_since_meridian) / SECS_IN_12_HOURS;
 
-    if (current_time_ratio < m_time_ratio_list[0].toDouble()) { // That means time has crossed a meridian
+    if (!m_time_ratio_list.isEmpty() && current_time_ratio < m_time_ratio_list[0].toDouble()) { // That means time has crossed a meridian
         m_time_ratio_list.clear();
     }
 
