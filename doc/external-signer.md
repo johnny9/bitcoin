@@ -2,6 +2,23 @@
 
 Bitcoin Core can be launched with `-signer=<cmd>` where `<cmd>` is an external tool which can sign transactions and perform other functions. For example, it can be used to communicate with a hardware wallet.
 
+When Bitcoin Core is built with an HWI manifest public key, it also looks for
+an installed HWI sidecar under `libexec/hwi`. The default external signer
+policy becomes `signed`: the command must be a single absolute path to `hwi`,
+the BIP340 signature over `hwi-manifest.json` must match the public key compiled
+into Bitcoin Core, the declared entry point must be `hwi`, and every file and
+internal symlink must match the manifest. Unlisted files and schema extensions
+are rejected. `-signerpolicy=any` restores the legacy behavior for an
+explicitly configured signer.
+
+On macOS, all Mach-O files in the HWI sidecar must receive their final Apple
+code signatures before `hwi-manifest.json` is generated and signed. The
+deployment step preserves that finalized directory while ad-hoc signing the
+rest of `Bitcoin-Qt.app`. The release detached-signature workflow still needs
+an equivalent ordering before this proof of concept can produce official
+notarized artifacts. See [the sidecar proof-of-concept guide](hwi-sidecar-poc.md)
+for build and packaging details.
+
 Interaction with external signer uses [Partially Signed Bitcoin Transaction (PSBT)](psbt.md).
 
 ## Example usage

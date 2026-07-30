@@ -7,11 +7,25 @@
 
 #include <common/system.h>
 #include <univalue.h>
+#include <util/result.h>
 
 #include <string>
 #include <vector>
 
 class PartiallySignedTransaction;
+
+//! Return the explicitly configured signer command, or the installed and signed
+//! HWI sidecar when one can be found.
+std::string GetExternalSignerCommand();
+
+//! Return whether this binary was built to require an authorized HWI sidecar.
+bool IsBundledHwiEnabled();
+
+//! Return whether the effective signer is the authorized bundled HWI.
+bool IsUsingBundledHwi();
+
+//! Verify the installed bundled HWI without launching it.
+util::Result<void> VerifyBundledHwi();
 
 //! Enables interaction with an external signing device or service, such as
 //! a hardware wallet. See doc/external-signer.md

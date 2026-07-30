@@ -11,6 +11,7 @@
 #include <qt/guiutil.h>
 
 #include <common/args.h>
+#include <external_signer.h>
 #include <interfaces/node.h>
 #include <mapport.h>
 #include <net.h>
@@ -716,7 +717,7 @@ bool OptionsModel::isRestartRequired() const
 
 bool OptionsModel::hasSigner()
 {
-    return gArgs.GetArg("-signer", "") != "";
+    return GetExternalSignerCommand() != "";
 }
 
 void OptionsModel::checkAndMigrate()

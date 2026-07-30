@@ -118,6 +118,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   core_io.cpp
   deploymentinfo.cpp
   external_signer.cpp
+  external_signer_verify.cpp
   init/common.cpp
   kernel/chainparams.cpp
   key.cpp
@@ -157,6 +158,16 @@ target_link_libraries(bitcoin_common
 )
 
 include(InstallBinaryComponent)
+
+if(BUNDLED_HWI_DIR)
+  include(GNUInstallDirs)
+  install(
+    DIRECTORY "${BUNDLED_HWI_DIR}/"
+    DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hwi"
+    USE_SOURCE_PERMISSIONS
+    COMPONENT hwi
+  )
+endif()
 
 if(ENABLE_WALLET)
   add_subdirectory(wallet)

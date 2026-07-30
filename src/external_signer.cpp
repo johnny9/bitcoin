@@ -2,19 +2,100 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <bitcoin-build-config.h> // IWYU pragma: keep
+
 #include <external_signer.h>
 
 #include <chainparams.h>
+#include <common/args.h>
 #include <common/run_command.h>
 #include <core_io.h>
+#include <external_signer_verify.h>
 #include <psbt.h>
 #include <util/strencodings.h>
 #include <util/subprocess.h>
+#include <util/translation.h>
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace {
+
+std::vector<std::string> SplitSignerCommand(const std::string& command)
+{
+    const auto bundled{FindBundledHwiExecutable()};
+    if (bundled && command == fs::PathToString(*bundled)) {
+        return {command};
+    }
+    return subprocess::util::split(command);
+}
+
+void VerifySignerCommand(const std::vector<std::string>& command)
+{
+    const std::string default_policy{std::string{HWI_MANIFEST_PUBKEY}.empty() ? "any" : "signed"};
+    const std::string policy{gArgs.GetArg("-signerpolicy", default_policy)};
+    if (policy == "any") {
+        const auto bundled{FindBundledHwiExecutable()};
+        if (!bundled || command != std::vector<std::string>{fs::PathToString(*bundled)}) return;
+    } else if (policy != "signed") {
+        throw std::runtime_error(strprintf("Unknown external signer policy: %s", policy));
+    }
+    auto verified{VerifySignedExternalSignerCommand(command, HWI_MANIFEST_PUBKEY)};
+    if (!verified) {
+        throw std::runtime_error(util::ErrorString(verified).original);
+    }
+}
+
+UniValue RunExternalSignerCommand(
+    const std::vector<std::string>& base_command,
+    const std::vector<std::string>& arguments,
+    const std::string& input = "")
+{
+    VerifySignerCommand(base_command);
+    return RunCommandParseJSON(Cat(base_command, arguments), input);
+}
+
+} // namespace
+
+std::string GetExternalSignerCommand()
+{
+    const std::string policy{gArgs.GetArg("-signerpolicy", IsBundledHwiEnabled() ? "signed" : "any")};
+    if (IsBundledHwiEnabled() && policy != "any") {
+        const auto bundled{FindBundledHwiExecutable()};
+        return bundled ? fs::PathToString(*bundled) : std::string{};
+    }
+    const std::string configured{gArgs.GetArg("-signer", "")};
+    if (!configured.empty()) return configured;
+    if (!IsBundledHwiEnabled()) return {};
+    const auto bundled{FindBundledHwiExecutable()};
+    return bundled ? fs::PathToString(*bundled) : std::string{};
+}
+
+bool IsBundledHwiEnabled()
+{
+    return !std::string{HWI_MANIFEST_PUBKEY}.empty();
+}
+
+bool IsUsingBundledHwi()
+{
+    if (!IsBundledHwiEnabled()) return false;
+    const auto bundled{FindBundledHwiExecutable()};
+    return bundled && GetExternalSignerCommand() == fs::PathToString(*bundled);
+}
+
+util::Result<void> VerifyBundledHwi()
+{
+    if (!IsBundledHwiEnabled()) {
+        return util::Error{Untranslated("This application was not built with a bundled HWI public key")};
+    }
+    const auto executable{FindBundledHwiExecutable()};
+    if (!executable) {
+        return util::Error{Untranslated("The bundled HWI executable was not found")};
+    }
+    return VerifyHwiBundle(executable->parent_path(), HWI_MANIFEST_PUBKEY);
+}
 
 ExternalSigner::ExternalSigner(std::vector<std::string> command, std::string chain, std::string fingerprint, std::string name)
     : m_command{std::move(command)}, m_chain{std::move(chain)}, m_fingerprint{std::move(fingerprint)}, m_name{std::move(name)} {}
@@ -27,9 +108,9 @@ std::vector<std::string> ExternalSigner::NetworkArg() const
 bool ExternalSigner::Enumerate(const std::string& command, std::vector<ExternalSigner>& signers, const std::string& chain)
 {
     // Call <command> enumerate
-    std::vector<std::string> cmd_args = Cat(subprocess::util::split(command), {"enumerate"});
+    const std::vector<std::string> base_command{SplitSignerCommand(command)};
 
-    const UniValue result = RunCommandParseJSON(cmd_args, "");
+    const UniValue result = RunExternalSignerCommand(base_command, {"enumerate"});
     if (!result.isArray()) {
         throw std::runtime_error(strprintf("'%s' received invalid response, expected array of signers", command));
     }
@@ -59,19 +140,19 @@ bool ExternalSigner::Enumerate(const std::string& command, std::vector<ExternalS
         if (model_field.isStr() && model_field.getValStr() != "") {
             name += model_field.getValStr();
         }
-        signers.emplace_back(subprocess::util::split(command), chain, fingerprintStr, name);
+        signers.emplace_back(base_command, chain, fingerprintStr, name);
     }
     return true;
 }
 
 UniValue ExternalSigner::DisplayAddress(const std::string& descriptor) const
 {
-    return RunCommandParseJSON(Cat(m_command, Cat(Cat({"--fingerprint", m_fingerprint}, NetworkArg()), {"displayaddress", "--desc", descriptor})), "");
+    return RunExternalSignerCommand(m_command, Cat(Cat({"--fingerprint", m_fingerprint}, NetworkArg()), {"displayaddress", "--desc", descriptor}));
 }
 
 UniValue ExternalSigner::GetDescriptors(const int account)
 {
-    return RunCommandParseJSON(Cat(m_command, Cat(Cat({"--fingerprint", m_fingerprint}, NetworkArg()), {"getdescriptors", "--account", strprintf("%d", account)})), "");
+    return RunExternalSignerCommand(m_command, Cat(Cat({"--fingerprint", m_fingerprint}, NetworkArg()), {"getdescriptors", "--account", strprintf("%d", account)}));
 }
 
 bool ExternalSigner::SignTransaction(PartiallySignedTransaction& psbtx, std::string& error)
@@ -97,10 +178,9 @@ bool ExternalSigner::SignTransaction(PartiallySignedTransaction& psbtx, std::str
         return false;
     }
 
-    const std::vector<std::string> command = Cat(m_command, Cat({"--stdin", "--fingerprint", m_fingerprint}, NetworkArg()));
     const std::string stdinStr = "signtx " + EncodeBase64(ssTx.str());
 
-    const UniValue signer_result = RunCommandParseJSON(command, stdinStr);
+    const UniValue signer_result = RunExternalSignerCommand(m_command, Cat({"--stdin", "--fingerprint", m_fingerprint}, NetworkArg()), stdinStr);
 
     if (signer_result.find_value("error").isStr()) {
         error = signer_result.find_value("error").get_str();
