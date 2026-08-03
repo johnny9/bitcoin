@@ -26,6 +26,7 @@
             "widgets"
           ]
         },
+        "qtdeclarative",
         "qttools",
         "libqrencode"
       ]

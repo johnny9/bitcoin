@@ -3,9 +3,10 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://opensource.org/license/mit/.
 
+import os
+import shlex
 import subprocess
 import sys
-import shlex
 
 
 def run(cmd, **kwargs):
@@ -17,7 +18,41 @@ def run(cmd, **kwargs):
         sys.exit(str(e))
 
 
+def commit_is_in_shard():
+    shard_count = int(os.getenv("TEST_ANCESTOR_SHARD_COUNT", "1"))
+    shard_index = int(os.getenv("TEST_ANCESTOR_SHARD_INDEX", "0"))
+    if shard_count < 1:
+        sys.exit("TEST_ANCESTOR_SHARD_COUNT must be at least 1")
+    if not 0 <= shard_index < shard_count:
+        sys.exit("TEST_ANCESTOR_SHARD_INDEX must identify an existing shard")
+    if shard_count == 1:
+        return True
+
+    test_base = os.getenv("TEST_BASE")
+    if not test_base:
+        sys.exit("TEST_BASE must be set when ancestor commit tests are sharded")
+    ordinal = int(run(
+        ["git", "rev-list", "--count", f"{test_base}..HEAD"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout)
+    if ordinal < 1:
+        sys.exit("ancestor commit ordinal must be at least 1")
+
+    selected = (ordinal - 1) % shard_count == shard_index
+    action = "Testing" if selected else "Skipping"
+    print(
+        f"{action} ancestor commit {ordinal} in shard "
+        f"{shard_index + 1}/{shard_count}",
+        flush=True,
+    )
+    return selected
+
+
 def main():
+    if not commit_is_in_shard():
+        return
+
     print("Running tests on commit ...")
     run(["git", "log", "-1"])
 

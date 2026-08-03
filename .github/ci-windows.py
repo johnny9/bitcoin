@@ -70,6 +70,9 @@ def generate(ci_type):
         "build",
         "-Werror=dev",
         "--preset=vs2026",
+        # QtDeclarative generates paths that exceed MAX_PATH when vcpkg uses
+        # its default location below the GitHub Actions workspace.
+        "-DVCPKG_INSTALLED_DIR=D:/v",
         # Using x64-windows-release for both host and target triplets
         # to ensure vcpkg builds only release packages, thereby optimizing
         # build time.
