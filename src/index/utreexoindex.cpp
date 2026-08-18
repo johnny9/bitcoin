@@ -215,10 +215,13 @@ std::unique_ptr<UtreexoIndex> g_utreexo_index;
 
 UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
                            ChainType chain_type, bool f_memory, bool f_wipe, UtreexoMode mode,
-                           std::span<const unsigned char> signet_challenge)
+                           std::span<const unsigned char> signet_challenge,
+                           std::optional<kernel::utreexo::Checkpoint> checkpoint_override)
     : BaseIndex(std::move(chain), "utreexo", "utreexoidx"),
       m_mode{mode},
-      m_checkpoint{kernel::utreexo::GetCompatibilityCheckpoint(chain_type, signet_challenge)},
+      m_checkpoint{checkpoint_override ? std::move(checkpoint_override) :
+                                        kernel::utreexo::GetCompatibilityCheckpoint(
+                                            chain_type, signet_challenge)},
       m_checkpoint_verified{!m_checkpoint}
 {
     const fs::path path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};

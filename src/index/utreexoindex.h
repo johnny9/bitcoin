@@ -171,7 +171,8 @@ public:
     explicit UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
                           ChainType chain_type, bool f_memory = false, bool f_wipe = false,
                           UtreexoMode mode = UtreexoMode::ROOTS,
-                          std::span<const unsigned char> signet_challenge = {});
+                          std::span<const unsigned char> signet_challenge = {},
+                          std::optional<kernel::utreexo::Checkpoint> checkpoint_override = std::nullopt);
 
     interfaces::Chain::NotifyOptions CustomOptions() override;
 

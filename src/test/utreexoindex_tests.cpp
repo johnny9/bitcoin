@@ -196,4 +196,76 @@ BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
     index.Stop();
 }
 
+BOOST_FIXTURE_TEST_CASE(record_mode_checkpoint_transition, TestChain100Setup)
+{
+    std::vector<const CBlockIndex*> chain;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
+        for (int height{0}; height <= tip->nHeight; ++height) {
+            chain.push_back(m_node.chainman->ActiveChain()[height]);
+        }
+    }
+    constexpr int CHECKPOINT_HEIGHT{50};
+    BOOST_REQUIRE_GT(chain.size(), static_cast<size_t>(CHECKPOINT_HEIGHT + 1));
+
+    UtreexoState checkpoint_state;
+    UtreexoState tip_state;
+    {
+        UtreexoIndex oracle{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                            /*f_memory=*/true};
+        BOOST_REQUIRE(oracle.Init());
+        oracle.Sync();
+        const auto checkpoint{oracle.LookUpState(*chain[CHECKPOINT_HEIGHT])};
+        const auto tip{oracle.LookUpState(*chain.back())};
+        BOOST_REQUIRE(checkpoint);
+        BOOST_REQUIRE(tip);
+        checkpoint_state = *checkpoint;
+        tip_state = *tip;
+        oracle.Stop();
+    }
+
+    const kernel::utreexo::Checkpoint checkpoint{
+        .height = CHECKPOINT_HEIGHT,
+        .block_hash = chain[CHECKPOINT_HEIGHT]->GetBlockHash(),
+        .stump = kernel::utreexo::Stump{
+            .num_leaves = checkpoint_state.num_leaves,
+            .roots = checkpoint_state.roots,
+        },
+    };
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                       /*f_memory=*/true, /*f_wipe=*/false, UtreexoMode::BRIDGE,
+                       /*signet_challenge=*/{}, checkpoint};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+
+    BOOST_CHECK(index.IsCheckpointVerified());
+    BOOST_CHECK(index.IsProofReady());
+    BOOST_CHECK(index.CanServeProofs());
+    BOOST_CHECK(!index.GetStorageInfo().recording);
+    BOOST_CHECK_EQUAL(index.GetStorageInfo().stats.hash_all_calls, 1U);
+    // Record mode does not claim historical Stumps or proofs. The checkpoint
+    // itself and every later normally hashed state are complete.
+    BOOST_CHECK(!index.LookUpState(*chain[CHECKPOINT_HEIGHT - 1]));
+    BOOST_CHECK(!index.LookUpProof(*chain[CHECKPOINT_HEIGHT]));
+    const auto indexed_checkpoint{index.LookUpState(*chain[CHECKPOINT_HEIGHT])};
+    const auto indexed_tip{index.LookUpState(*chain.back())};
+    BOOST_REQUIRE(indexed_checkpoint);
+    BOOST_REQUIRE(indexed_tip);
+    BOOST_CHECK(*indexed_checkpoint == checkpoint_state);
+    BOOST_CHECK(*indexed_tip == tip_state);
+    BOOST_REQUIRE(index.LookUpProof(*chain[CHECKPOINT_HEIGHT + 1]));
+
+    Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+    m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+    index.Stop();
+    BOOST_REQUIRE(index.Init());
+    BOOST_CHECK(index.IsCheckpointVerified());
+    BOOST_CHECK(index.IsProofReady());
+    BOOST_CHECK(index.CanServeProofs());
+    BOOST_REQUIRE(index.LookUpState(*chain[CHECKPOINT_HEIGHT]));
+    BOOST_REQUIRE(index.LookUpProof(*chain[CHECKPOINT_HEIGHT + 1]));
+    index.Stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
