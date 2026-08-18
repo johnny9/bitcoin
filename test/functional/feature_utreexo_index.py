@@ -52,7 +52,7 @@ class UtreexoIndexTest(BitcoinTestFramework):
         self.stop_node(0)
         node.assert_start_raises_init_error(
             extra_args=["-utreexo=invalid"],
-            expected_msg="Error: Unknown -utreexo mode 'invalid'. Supported modes are 0, roots, and bridge.",
+            expected_msg="Error: Unknown -utreexo mode 'invalid'. Supported modes are 0, roots, bridge, and archive.",
         )
         node.assert_start_raises_init_error(
             extra_args=["-utreexo=roots", "-utreexocache=3"],

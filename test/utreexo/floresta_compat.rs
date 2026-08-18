@@ -12,6 +12,7 @@ use bitcoin::hashes::sha256;
 use bitcoin::{Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 use floresta_chain::{ChainParams, LeafData};
 use floresta_chain::pruned_utreexo::consensus::Consensus;
+use floresta_wire::block_proof::UtreexoProof;
 use rustreexo::mem_forest::MemForest;
 use rustreexo::node_hash::{AccumulatorHash, BitcoinNodeHash};
 use rustreexo::proof::Proof;
@@ -151,6 +152,15 @@ struct BridgeResponse {
 struct BridgeFixture {
     block: String,
     response: BridgeResponse,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireProofFixture {
+    response_hex: String,
+    block_hash: String,
+    targets: Vec<u64>,
+    proof_hashes: Vec<String>,
+    leaf_count: usize,
 }
 
 fn hash_preimage(preimage: u8) -> BitcoinNodeHash {
@@ -573,6 +583,28 @@ fn check_bridge_proof(path: &str) -> Result<usize, String> {
     Ok(1)
 }
 
+fn check_wire_proof(path: &str) -> Result<usize, String> {
+    let fixture = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let fixture: WireProofFixture =
+        serde_json::from_str(&fixture).map_err(|error| error.to_string())?;
+    let encoded = hex::decode(fixture.response_hex).map_err(|error| error.to_string())?;
+    let proof: UtreexoProof =
+        consensus::deserialize(&encoded).map_err(|error| error.to_string())?;
+    if proof.block_hash.to_string() != fixture.block_hash {
+        return Err("Floresta decoded a different uproof block hash".to_owned());
+    }
+    if proof.targets != fixture.targets {
+        return Err("Floresta decoded different uproof targets".to_owned());
+    }
+    if hash_strings(&proof.proof_hashes) != fixture.proof_hashes {
+        return Err("Floresta decoded different uproof hashes".to_owned());
+    }
+    if proof.leaf_data.len() != fixture.leaf_count {
+        return Err("Floresta decoded a different compact leaf count".to_owned());
+    }
+    Ok(1)
+}
+
 fn main() -> Result<(), String> {
     let arguments: Vec<_> = env::args().collect();
     if arguments.len() == 3 && arguments[1] == "--bridge-proof" {
@@ -580,9 +612,14 @@ fn main() -> Result<(), String> {
         println!("Floresta compatibility: {proof_count} Core bridge proof passed");
         return Ok(());
     }
+    if arguments.len() == 3 && arguments[1] == "--wire-proof" {
+        let proof_count = check_wire_proof(&arguments[2])?;
+        println!("Floresta compatibility: {proof_count} Core wire proof passed");
+        return Ok(());
+    }
     if arguments.len() != 5 {
         return Err(
-            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <utreexo_checkpoints.json> <differential-output.json>\n       floresta_compat --bridge-proof <core-rpc-fixture.json>"
+            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <utreexo_checkpoints.json> <differential-output.json>\n       floresta_compat --bridge-proof <core-rpc-fixture.json>\n       floresta_compat --wire-proof <core-p2p-fixture.json>"
                 .to_owned(),
         );
     }

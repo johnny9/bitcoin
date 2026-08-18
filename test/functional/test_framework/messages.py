@@ -60,6 +60,8 @@ NODE_WITNESS = (1 << 3)
 NODE_COMPACT_FILTERS = (1 << 6)
 NODE_NETWORK_LIMITED = (1 << 10)
 NODE_P2P_V2 = (1 << 11)
+NODE_UTREEXO = (1 << 12)
+NODE_UTREEXO_ARCHIVE = (1 << 13)
 
 MSG_TX = 1
 MSG_BLOCK = 2
@@ -1915,6 +1917,85 @@ class msg_cfcheckpt:
     def __repr__(self):
         return "msg_cfcheckpt(filter_type={:#x}, stop_hash={:x})".format(
             self.filter_type, self.stop_hash)
+
+
+class UtreexoCompactLeafData:
+    __slots__ = ("header_code", "amount", "script_kind", "script_pub_key")
+
+    def __init__(self, header_code=0, amount=0, script_kind=0, script_pub_key=b""):
+        self.header_code = header_code
+        self.amount = amount
+        self.script_kind = script_kind
+        self.script_pub_key = script_pub_key
+
+    def deserialize(self, f):
+        self.header_code = int.from_bytes(f.read(4), "little")
+        self.amount = int.from_bytes(f.read(8), "little")
+        self.script_kind = int.from_bytes(f.read(1), "little")
+        self.script_pub_key = deser_string(f) if self.script_kind == 0 else b""
+
+    def serialize(self):
+        result = self.header_code.to_bytes(4, "little")
+        result += self.amount.to_bytes(8, "little")
+        result += self.script_kind.to_bytes(1, "little")
+        if self.script_kind == 0:
+            result += ser_string(self.script_pub_key)
+        return result
+
+
+class msg_getuproof:
+    __slots__ = ("block_hash", "request_mask", "proof_hash_bitmap", "leaf_bitmap")
+    msgtype = b"getuproof"
+
+    def __init__(self, block_hash=0, request_mask=7, proof_hash_bitmap=b"", leaf_bitmap=b""):
+        self.block_hash = block_hash
+        self.request_mask = request_mask
+        self.proof_hash_bitmap = proof_hash_bitmap
+        self.leaf_bitmap = leaf_bitmap
+
+    def deserialize(self, f):
+        self.block_hash = deser_uint256(f)
+        self.request_mask = int.from_bytes(f.read(1), "little")
+        self.proof_hash_bitmap = deser_string(f)
+        self.leaf_bitmap = deser_string(f)
+
+    def serialize(self):
+        return (
+            ser_uint256(self.block_hash)
+            + self.request_mask.to_bytes(1, "little")
+            + ser_string(self.proof_hash_bitmap)
+            + ser_string(self.leaf_bitmap)
+        )
+
+
+class msg_uproof:
+    __slots__ = ("block_hash", "proof_hashes", "targets", "leaf_data")
+    msgtype = b"uproof"
+
+    def __init__(self):
+        self.block_hash = 0
+        self.proof_hashes = []
+        self.targets = []
+        self.leaf_data = []
+
+    def deserialize(self, f):
+        self.block_hash = deser_uint256(f)
+        self.proof_hashes = [f.read(32) for _ in range(deser_compact_size(f))]
+        self.targets = [deser_compact_size(f) for _ in range(deser_compact_size(f))]
+        self.leaf_data = []
+        for _ in range(deser_compact_size(f)):
+            leaf = UtreexoCompactLeafData()
+            leaf.deserialize(f)
+            self.leaf_data.append(leaf)
+
+    def serialize(self):
+        result = ser_uint256(self.block_hash) + ser_compact_size(len(self.proof_hashes))
+        result += b"".join(self.proof_hashes)
+        result += ser_compact_size(len(self.targets))
+        result += b"".join(ser_compact_size(target) for target in self.targets)
+        result += ser_compact_size(len(self.leaf_data))
+        result += b"".join(leaf.serialize() for leaf in self.leaf_data)
+        return result
 
 class msg_sendtxrcncl:
     __slots__ = ("version", "salt")

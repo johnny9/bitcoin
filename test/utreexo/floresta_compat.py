@@ -65,6 +65,7 @@ def write_project(project_dir: Path, floresta_dir: Path, checker: Path) -> Path:
     source_dir.mkdir(parents=True)
     shutil.copyfile(checker, source_dir / "main.rs")
     floresta_crate = floresta_dir / "crates" / "floresta-chain"
+    floresta_wire_crate = floresta_dir / "crates" / "floresta-wire"
     manifest = f"""\
 [package]
 name = "bitcoin-core-floresta-compat"
@@ -75,6 +76,7 @@ publish = false
 [dependencies]
 bitcoin = "={BITCOIN_VERSION}"
 floresta-chain = {{ path = {json.dumps(str(floresta_crate))} }}
+floresta-wire = {{ path = {json.dumps(str(floresta_wire_crate))} }}
 hex = "=0.4.3"
 rustreexo = "=0.6.0"
 serde = {{ version = "=1.0.228", features = ["derive"] }}
@@ -165,6 +167,18 @@ def main() -> None:
         )
         environment = os.environ.copy()
         environment["CARGO_TARGET_DIR"] = str(target_dir)
+        environment.setdefault("CARGO_INCREMENTAL", "0")
+        environment.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+        depends_prefixes = [
+            path for path in (repository / "depends").iterdir()
+            if path.is_dir() and any((path / "lib" / "cmake").glob("Boost-*"))
+        ]
+        if len(depends_prefixes) == 1:
+            existing_prefix = environment.get("CMAKE_PREFIX_PATH")
+            environment["CMAKE_PREFIX_PATH"] = os.pathsep.join(
+                filter(None, [existing_prefix, str(depends_prefixes[0])])
+            )
+        environment.setdefault("NUM_JOBS", "2")
         run(command, env=environment)
 
         environment["UTREEXO_DIFFERENTIAL_VECTORS"] = str(differential_fixture)
@@ -178,16 +192,44 @@ def main() -> None:
         )
 
         if args.functional_config:
+            daemon_build = [
+                "cargo",
+                "build",
+                "--quiet",
+            ]
+            if args.offline:
+                daemon_build.append("--offline")
+            daemon_build.extend([
+                "--manifest-path",
+                str(floresta_dir / "Cargo.toml"),
+                "-p",
+                "florestad",
+            ])
+            run(daemon_build, env=environment)
             checker_binary = target_dir / "debug" / "bitcoin-core-floresta-compat"
             if not checker_binary.is_file():
                 raise SystemExit(f"Floresta checker binary not found at {checker_binary}")
+            daemon_binary = target_dir / "debug" / "florestad"
+            if not daemon_binary.is_file():
+                raise SystemExit(f"Floresta daemon binary not found at {daemon_binary}")
             environment["UTREEXO_FLORESTA_CHECKER"] = str(checker_binary)
+            environment["FLORESTA_DAEMON"] = str(daemon_binary)
             run(
                 [
                     sys.executable,
                     str(repository / "test" / "functional" / "feature_utreexo_rpc.py"),
                     f"--configfile={args.functional_config.resolve()}",
                     f"--tmpdir={temp_dir / 'functional'}",
+                    f"--cachedir={temp_dir / 'cache'}",
+                ],
+                env=environment,
+            )
+            run(
+                [
+                    sys.executable,
+                    str(repository / "test" / "functional" / "feature_utreexo_p2p.py"),
+                    f"--configfile={args.functional_config.resolve()}",
+                    f"--tmpdir={temp_dir / 'functional-p2p'}",
                     f"--cachedir={temp_dir / 'cache'}",
                 ],
                 env=environment,

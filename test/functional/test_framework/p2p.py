@@ -56,6 +56,7 @@ from test_framework.messages import (
     msg_getcfilters,
     msg_getdata,
     msg_getheaders,
+    msg_getuproof,
     msg_headers,
     msg_inv,
     msg_mempool,
@@ -68,6 +69,7 @@ from test_framework.messages import (
     msg_sendheaders,
     msg_sendtxrcncl,
     msg_tx,
+    msg_uproof,
     MSG_TX,
     MSG_TYPE_MASK,
     msg_verack,
@@ -139,6 +141,7 @@ MESSAGEMAP = {
     b"getcfilters": msg_getcfilters,
     b"getdata": msg_getdata,
     b"getheaders": msg_getheaders,
+    b"getuproof": msg_getuproof,
     b"headers": msg_headers,
     b"inv": msg_inv,
     b"mempool": msg_mempool,
@@ -151,6 +154,7 @@ MESSAGEMAP = {
     b"sendheaders": msg_sendheaders,
     b"sendtxrcncl": msg_sendtxrcncl,
     b"tx": msg_tx,
+    b"uproof": msg_uproof,
     b"verack": msg_verack,
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
@@ -556,6 +560,7 @@ class P2PInterface(P2PConnection):
     def on_getblocktxn(self, message): pass
     def on_getdata(self, message): pass
     def on_getheaders(self, message): pass
+    def on_getuproof(self, message): pass
     def on_headers(self, message): pass
     def on_mempool(self, message): pass
     def on_merkleblock(self, message): pass
@@ -566,6 +571,7 @@ class P2PInterface(P2PConnection):
     def on_sendheaders(self, message): pass
     def on_sendtxrcncl(self, message): pass
     def on_tx(self, message): pass
+    def on_uproof(self, message): pass
     def on_wtxidrelay(self, message): pass
 
     def on_inv(self, message):

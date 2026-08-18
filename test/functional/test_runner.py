@@ -374,6 +374,8 @@ BASE_SCRIPTS = [
     'feature_coinstatsindex.py',
     'feature_coinstatsindex_compatibility.py',
     'feature_utreexo_index.py',
+    'feature_utreexo_p2p.py',
+    'feature_utreexo_p2p.py --v2transport',
     'feature_utreexo_rpc.py',
     'wallet_orphanedreward.py',
     'wallet_musig.py',

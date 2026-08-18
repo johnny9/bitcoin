@@ -50,6 +50,8 @@ SHORTID = {
     26: b"getcfcheckpt",
     27: b"cfcheckpt",
     28: b"addrv2",
+    29: b"uproof",
+    30: b"getuproof",
     37: b"feature",
 }
 
