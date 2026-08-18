@@ -120,11 +120,13 @@ positions use the minimum row count for the current Forest, while proof targets 
 the canonical fixed 63-row wire space. It exposes no proof service yet; "root-only" describes the
 index capability, not an ability to update from a Stump alone.
 
-On first initialization the Forest is empty. Genesis records the empty Stump, and subsequent
-blocks are processed sequentially. The index database stores the resulting leaf count and roots
-at every height. Deletion and addition hashes are separate recovery records and are retained only
-within the bounded recovery window around the durable `BaseIndex` marker. These records use Core's
-internal database serialization and are not a P2P or cross-client format.
+On first initialization the Forest is empty and subsequent blocks are processed sequentially.
+Roots and archive modes store the resulting leaf count and roots at every height. A fresh bridge
+on a network with a pinned checkpoint instead uses the record-mode bootstrap described below;
+pre-checkpoint historical Stumps and proofs are deliberately unavailable in that case. Deletion
+and addition hashes are separate recovery records and are retained only within the bounded
+recovery window around the durable `BaseIndex` marker. These records use Core's internal database
+serialization and are not a P2P or cross-client format.
 
 The current Forest is persisted in a separate LevelDB. Every live node has a stable numeric ID and
 a record containing its hash, parent, children, and leaf flag. A second keyspace maps each live
@@ -137,6 +139,27 @@ records; it does not reconstruct the complete topology in memory.
 default). Half is assigned to LevelDB and half to a least-recently-used node cache. Cache eviction
 does not affect correctness or persistence; it trades additional random reads for lower RAM use.
 `getutreexoinfo` reports persisted node and leaf counts plus current and maximum cached-node counts.
+
+For a brand-new mainnet or default-signet bridge, the Forest automatically starts in record mode.
+It applies the exact same leaf additions, deletions, topology contractions, leaf-position updates,
+tip markers, and bounded undo as normal mode, but skips proof construction and most interior-hash
+updates before the pinned checkpoint. This removes repeated ancestor rewrites during the largest
+part of the bootstrap. `getutreexoinfo` reports `forest.recording=true`; the current `state`,
+historical pre-checkpoint roots, and proof RPCs are unavailable while that flag is set.
+
+After recording the checkpoint block, the Forest traverses each root in postorder and hashes every
+live interior node after its children. Rewrites are committed in bounded batches, so this pass does
+not materialize the Forest in RAM. A persistent recording marker remains set throughout the pass.
+If interrupted, startup either rewinds an uncommitted checkpoint block or safely repeats the hash
+pass; only a final synchronous batch publishes the checkpoint roots and switches the Forest to
+normal proof-producing mode. Progress is logged every 30 seconds. The resulting `NumLeaves` and
+ordered roots must exactly match the pinned checkpoint before indexing continues.
+
+Record mode is only an optimization for a new bridge build. Archive mode must construct every
+historical proof and therefore uses normal hashing from genesis. Roots mode likewise preserves
+every historical Stump. An existing normally hashed bridge remains compatible and continues in
+normal mode; using record mode for a replacement build requires `-reindex-utreexo`. A persisted
+record-mode Forest must be resumed with `-utreexo=bridge` or explicitly rebuilt.
 
 Each block update records the prior values of every changed node and leaf key. The changed keys,
 per-block undo, and new Forest metadata are written in one LevelDB WAL batch, using atomic batch
@@ -160,7 +183,7 @@ A first mainnet build requires an unpruned block store with block undo data back
 the node with, for example:
 
 ```sh
-bitcoind -utreexo=archive -utreexocache=1024
+bitcoind -utreexo=bridge -utreexocache=1024
 ```
 
 The index follows the validated chainstate, including the background validated chain when an
@@ -179,6 +202,8 @@ that takes at least 100 milliseconds; it is an observation, not a LevelDB stop-w
 `getutreexoinfo` exposes the same measurements in machine-readable form. Its `performance` object
 contains per-process index throughput, ETA, and phase latency. The `forest.cache`, `forest.io`, and
 `forest.latency_ms` objects contain cumulative counters since this Forest store was opened.
+Record-mode block latency and the completed full-hash pass count, node count, and latency are
+reported separately in `forest.latency_ms`.
 `forest.database` reports current disk and estimated LevelDB memory use plus cumulative compaction
 statistics. `proof_service` reports block- and transaction-proof P2P request, response, byte,
 rate-limit, and latency counters. Proof p50 and p95 values are bounded-histogram estimates;

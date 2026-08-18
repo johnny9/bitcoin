@@ -234,6 +234,8 @@ RPCMethod getutreexoinfo()
                 {RPCResult::Type::NUM, "max_ms", "Maximum successful proof lookup and response construction latency"},
             }},
             {RPCResult::Type::OBJ, "forest", "Disk-backed Forest storage status", {
+                {RPCResult::Type::BOOL, "recording",
+                    "Whether topology is being recorded with interior hashing deferred until the checkpoint"},
                 {RPCResult::Type::NUM, "nodes", "Persisted Forest node records"},
                 {RPCResult::Type::NUM, "live_leaves", "Current live leaf lookup records"},
                 {RPCResult::Type::NUM, "cached_nodes", "Forest nodes currently held in memory"},
@@ -267,6 +269,13 @@ RPCMethod getutreexoinfo()
                     {RPCResult::Type::NUM, "proof_p50", "Approximate median proof construction"},
                     {RPCResult::Type::NUM, "proof_p95", "Approximate 95th percentile proof construction"},
                     {RPCResult::Type::NUM, "proof_max", "Maximum proof construction"},
+                    {RPCResult::Type::NUM, "record_calls", "Successful deferred-hashing block updates"},
+                    {RPCResult::Type::NUM, "record_average", "Average deferred-hashing block update"},
+                    {RPCResult::Type::NUM, "record_max", "Maximum deferred-hashing block update"},
+                    {RPCResult::Type::NUM, "hash_all_calls", "Completed full interior-hash passes"},
+                    {RPCResult::Type::NUM, "hash_all_nodes", "Nodes scanned by completed full interior-hash passes"},
+                    {RPCResult::Type::NUM, "hash_all_average", "Average completed full interior-hash pass"},
+                    {RPCResult::Type::NUM, "hash_all_max", "Maximum completed full interior-hash pass"},
                     {RPCResult::Type::NUM, "db_write_average", "Average atomic Forest database batch"},
                     {RPCResult::Type::NUM, "db_write_max", "Maximum atomic Forest database batch"},
                 }},
@@ -340,6 +349,7 @@ RPCMethod getutreexoinfo()
             proof_service_json.pushKV("max_ms", static_cast<double>(proof_service.max_us) / 1'000);
             result.pushKV("proof_service", std::move(proof_service_json));
             UniValue forest(UniValue::VOBJ);
+            forest.pushKV("recording", storage.recording);
             forest.pushKV("nodes", storage.nodes);
             forest.pushKV("live_leaves", storage.live_leaves);
             forest.pushKV("cached_nodes", storage.cached_nodes);
@@ -378,6 +388,14 @@ RPCMethod getutreexoinfo()
             latency.pushKV("proof_p50", static_cast<double>(stats.proof_p50_us) / 1'000);
             latency.pushKV("proof_p95", static_cast<double>(stats.proof_p95_us) / 1'000);
             latency.pushKV("proof_max", static_cast<double>(stats.proof_max_us) / 1'000);
+            latency.pushKV("record_calls", stats.record_calls);
+            latency.pushKV("record_average", AverageMillis(stats.record_total_us, stats.record_calls));
+            latency.pushKV("record_max", static_cast<double>(stats.record_max_us) / 1'000);
+            latency.pushKV("hash_all_calls", stats.hash_all_calls);
+            latency.pushKV("hash_all_nodes", stats.hash_all_nodes);
+            latency.pushKV("hash_all_average", AverageMillis(
+                stats.hash_all_total_us, stats.hash_all_calls));
+            latency.pushKV("hash_all_max", static_cast<double>(stats.hash_all_max_us) / 1'000);
             latency.pushKV("db_write_average", AverageMillis(
                 stats.db_write_total_us, stats.write_batches));
             latency.pushKV("db_write_max", static_cast<double>(stats.db_write_max_us) / 1'000);
