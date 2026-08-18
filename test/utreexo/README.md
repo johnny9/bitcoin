@@ -15,7 +15,14 @@ production `LeafData` code and its pinned rustreexo 0.6.0 dependency. It checks:
   targets and proof hashes after leaves move above the bottom row; and
 - an optional live bridge test in which Floresta consumes a Core RPC block proof, reconstructs
   and hashes its leaves, derives additions from the Bitcoin block, and reaches Core's exact
-  post-block Stump.
+  post-block Stump;
+- Floresta's production decoder consuming the exact bytes of a live Core `uproof`; and
+- the pinned, unmodified `florestad` syncing on regtest with Core as its only peer, followed by
+  validation of an additional newly mined spending transaction and its block proof.
+
+The pinned daemon has no proof-carrying transaction decoder or proof-aware mempool path. These
+tests therefore establish transaction-input compatibility during block validation, not pre-block
+mempool admission.
 
 Build Core's test binary before running the cross-client test:
 
@@ -32,7 +39,8 @@ test/utreexo/floresta_compat.py --floresta-dir /path/to/Floresta
 Pass `--offline` when the pinned Rust dependencies are already cached. Use `--core-test` if the
 test binary is in a different build directory.
 
-To include the live bridge RPC test, build `bitcoind` and pass the functional-test config:
+To include the RPC, P2P wire, and real-daemon tests, build `bitcoind` and pass the functional-test
+config. This also compiles the pinned `florestad` binary:
 
 ```sh
 cmake --build build-utreexo --target bitcoind test_bitcoin

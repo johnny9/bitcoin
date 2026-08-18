@@ -160,7 +160,7 @@ A first mainnet build requires an unpruned block store with block undo data back
 the node with, for example:
 
 ```sh
-bitcoind -utreexo=bridge -utreexocache=1024
+bitcoind -utreexo=archive -utreexocache=1024
 ```
 
 The index follows the validated chainstate, including the background validated chain when an
@@ -180,15 +180,16 @@ that takes at least 100 milliseconds; it is an observation, not a LevelDB stop-w
 contains per-process index throughput, ETA, and phase latency. The `forest.cache`, `forest.io`, and
 `forest.latency_ms` objects contain cumulative counters since this Forest store was opened.
 `forest.database` reports current disk and estimated LevelDB memory use plus cumulative compaction
-statistics. Proof p50 and p95 values are bounded-histogram estimates; LevelDB table and compaction
+statistics. `proof_service` reports archive P2P request, response, byte, rate-limit, and latency
+counters. Proof p50 and p95 values are bounded-histogram estimates; LevelDB table and compaction
 byte counts inherit the precision of LevelDB's statistics property. These diagnostics do not
-enable additional debug categories and are available in both `roots` and `bridge` modes.
+enable additional debug categories and are available in every enabled mode.
 
 The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
 restart once with `-reindex-utreexo` to wipe only this index and rebuild it from Core's retained
 blocks. Do not use that option when the required historical block or undo files have been pruned.
 
-## Bridge mode and RPC compatibility
+## Bridge, archive, and Floresta compatibility
 
 `-utreexo=bridge` uses the same validated-chain index and durable Forest, and enables proof
 serving only after the index has caught up to Core's validated active-chain tip. It does not
@@ -225,12 +226,52 @@ reorganization as deep as Core's minimum retained block-data window. Proof looku
 the requested block to be on the active chain and then replays the stored deletion proof and the
 block's addition hashes against the parent Stump; inconsistent records are never returned.
 
-`test/utreexo/floresta_compat.py --functional-config=<config.ini>` starts the functional bridge
-test, obtains a real Core-generated block and RPC proof, and passes both to the pinned Floresta
-revision. Floresta reconstructs and hashes every full leaf, derives additions from the serialized
-Bitcoin block, verifies the proof with rustreexo, updates its production Stump, and compares the
-resulting leaf count and roots with Core's response.
+`-utreexo=archive` keeps the same current Forest and RPC interface, but writes every block proof
+to checksummed append-only `indexes/utreexo/proofs/uprNNNNN.dat` files. The index database stores
+only the block-hash-to-position entries and the append cursor. Proof files rotate at 128 MiB and
+preallocate in 16 MiB chunks. The proof file is flushed before the BaseIndex batch commits its
+cursor. Startup truncates any uncommitted tail and removes files beyond that cursor, so interrupted
+writes are replayed from Core's block and undo data. Each read authenticates its record checksum.
 
-P2P message IDs, service bits, compact proof-leaf compression, trusted AssumeUtreexo snapshot
-bootstrapping, and permanent wire encodings remain outside this experimental RPC-first bridge
-profile.
+Archive mode must be built sequentially from genesis. Switching an already populated roots or
+bridge index to archive fails closed because the historical proofs do not exist; restart with
+`-reindex-utreexo` while the complete block and undo history is still available. Archive storage
+is unbounded. Historical measurements from the draft protocol put proof data in the hundreds of
+gigabytes, so a mainnet operator should budget roughly a terabyte for the proof archive in addition
+to Core's blocks, chainstate, index database, and current Forest.
+
+When archive mode is configured, Core advertises Floresta's current experimental service bits
+`NODE_UTREEXO` (bit 12) and `NODE_UTREEXO_ARCHIVE` (bit 13). As with `NODE_NETWORK` during IBD,
+the bits describe the configured eventual role; `getuproof` requests are ignored until the index
+is caught up to the validated active-chain tip and the compatibility checkpoint is verified.
+
+The pinned Floresta revision selects block-proof peers using `NODE_UTREEXO`, so interoperable
+archive nodes currently have to advertise both bits. This implementation serves block proofs but
+does not relay proof-carrying transactions. The same Floresta revision has no `utreexotx` decoder
+or proof-aware mempool admission path, so an unmodified client can authenticate transaction inputs
+once they appear in a block, but it cannot authenticate a previously unseen transaction for
+pre-block mempool admission. That requires a coordinated future protocol and Floresta change;
+`getutreexotxproof` remains available as a local RPC in the meantime.
+
+The interoperable P2P messages are:
+
+- `getuproof`: block hash, field mask, proof-hash bitmap, and leaf bitmap;
+- `uproof`: block hash, selected sibling hashes, CompactSize targets, and compact deletion leaves;
+- BIP324 short message IDs 30 and 29 respectively.
+
+All request vectors and response counts have explicit bounds, unknown mask bits and trailing bytes
+are rejected, responses larger than the pinned Floresta transport's 5,000,000-byte limit are not
+sent, and each peer has a 64-request/second token bucket with a 256-request burst. Full scripts are
+currently sent using Floresta's `Other` compact-leaf tag. This is always reconstructable; the four
+script-type tags can be added later as a bandwidth optimization without changing leaf commitments.
+
+`test/utreexo/floresta_compat.py --functional-config=<config.ini>` exercises both paths. It passes
+a real Core-generated RPC proof to Floresta's production chain code, feeds a live `uproof` payload
+through Floresta's production wire decoder, and starts the pinned unmodified `florestad` binary on
+regtest with this Core node as its only peer. The test succeeds only after Floresta validates to
+Core's tip and then validates one additional newly mined spending transaction using Core's block
+proof.
+
+The service bits and message assignments follow the currently pinned Floresta implementation and
+remain experimental until the Utreexo BIPs stabilize. They must not be interpreted as a permanent
+Bitcoin protocol allocation.
