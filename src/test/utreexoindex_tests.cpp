@@ -123,6 +123,44 @@ BOOST_FIXTURE_TEST_CASE(bridge_block_proofs, TestChain100Setup)
     index.Stop();
 }
 
+BOOST_FIXTURE_TEST_CASE(archive_block_proofs_survive_restart, TestChain100Setup)
+{
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                       /*f_memory=*/true,
+                       /*f_wipe=*/false, UtreexoMode::ARCHIVE};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+
+    std::vector<const CBlockIndex*> chain;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
+        for (int height{0}; height <= tip->nHeight; ++height) {
+            chain.push_back(m_node.chainman->ActiveChain()[height]);
+        }
+    }
+
+    BOOST_CHECK(index.CanServeArchiveProofs());
+    const UtreexoStorageInfo storage{index.GetStorageInfo()};
+    BOOST_CHECK_EQUAL(storage.archived_proofs, chain.size());
+    BOOST_CHECK_GT(storage.archive_bytes, 0U);
+    for (const CBlockIndex* block : chain) {
+        const auto proof{index.LookUpProof(*block)};
+        BOOST_REQUIRE(proof);
+        BOOST_CHECK(proof->block_hash == block->GetBlockHash());
+        BOOST_CHECK_EQUAL(proof->height, block->nHeight);
+    }
+
+    Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+    m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+    index.Stop();
+    BOOST_REQUIRE(index.Init());
+    BOOST_CHECK(index.CanServeArchiveProofs());
+    BOOST_REQUIRE(index.LookUpProof(*chain.front()));
+    BOOST_REQUIRE(index.LookUpProof(*chain.back()));
+    index.Stop();
+}
+
 BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
 {
     UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::MAIN,

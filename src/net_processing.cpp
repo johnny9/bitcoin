@@ -22,6 +22,7 @@
 #include <flatfile.h>
 #include <headerssync.h>
 #include <index/blockfilterindex.h>
+#include <index/utreexoindex.h>
 #include <kernel/types.h>
 #include <logging.h>
 #include <merkleblock.h>
@@ -37,6 +38,7 @@
 #include <node/txdownloadman.h>
 #include <node/txorphanage.h>
 #include <node/txreconciliation.h>
+#include <node/utreexo/wire.h>
 #include <node/warnings.h>
 #include <policy/feerate.h>
 #include <policy/fees/block_policy_estimator.h>
@@ -186,6 +188,10 @@ static constexpr auto AVG_FEEFILTER_BROADCAST_INTERVAL{10min};
 static constexpr auto MAX_FEEFILTER_CHANGE_DELAY{5min};
 /** Maximum number of compact filters that may be requested with one getcfilters. See BIP 157. */
 static constexpr uint32_t MAX_GETCFILTERS_SIZE = 1000;
+
+/** Bound random proof-file reads by one peer while permitting useful IBD. */
+static constexpr double UTREEXO_PROOF_REQUESTS_PER_SECOND{64.0};
+static constexpr double UTREEXO_PROOF_REQUEST_BURST{256.0};
 /** Maximum number of cf hashes that may be requested with one getcfheaders. See BIP 157. */
 static constexpr uint32_t MAX_GETCFHEADERS_SIZE = 2000;
 /** the maximum percentage of addresses from our addrman to return in response to a getaddr message. */
@@ -386,6 +392,13 @@ struct Peer {
     std::atomic<uint64_t> m_addr_rate_limited{0};
     /** Total number of addresses that were processed (excludes rate-limited ones). */
     std::atomic<uint64_t> m_addr_processed{0};
+
+    /** Per-peer limiter for historical Utreexo proof reads. */
+    util::TokenBucket<NodeClock> m_utreexo_proof_bucket
+        GUARDED_BY(NetEventsInterface::g_msgproc_mutex){
+            UTREEXO_PROOF_REQUESTS_PER_SECOND,
+            UTREEXO_PROOF_REQUEST_BURST,
+            UTREEXO_PROOF_REQUEST_BURST};
 
     /** Whether we've sent this peer a getheaders in response to an inv prior to initial-headers-sync completing */
     bool m_inv_triggered_getheaders_before_sync GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
@@ -5317,6 +5330,85 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
     if (msg_type == NetMsgType::GETCFILTERS) {
         ProcessGetCFilters(pfrom, peer, vRecv);
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETUPROOF) {
+        node::utreexo::ProofRequest request;
+        vRecv >> request;
+        if (!vRecv.empty()) throw std::ios_base::failure("trailing getuproof data");
+
+        if (!(peer.m_our_services & NODE_UTREEXO_ARCHIVE) || !g_utreexo_index ||
+            !g_utreexo_index->CanServeArchiveProofs()) {
+            if (g_utreexo_index) g_utreexo_index->RecordProofUnavailable();
+            LogDebug(BCLog::NET, "Ignoring getuproof while the archive is unavailable, peer=%d",
+                     pfrom.GetId());
+            return;
+        }
+
+        peer.m_utreexo_proof_bucket.increment(NodeClock::now());
+        if (peer.m_utreexo_proof_bucket.value() < 1.0) {
+            g_utreexo_index->RecordProofRateLimited();
+            LogDebug(BCLog::NET, "Rate limiting getuproof, peer=%d", pfrom.GetId());
+            return;
+        }
+        peer.m_utreexo_proof_bucket.decrement();
+
+        const CBlockIndex* block_index;
+        {
+            LOCK(cs_main);
+            block_index = m_chainman.m_blockman.LookupBlockIndex(request.block_hash);
+            if (!block_index || !m_chainman.ActiveChain().Contains(*block_index)) {
+                g_utreexo_index->RecordProofUnavailable();
+                LogDebug(BCLog::NET, "Ignoring getuproof for unknown or inactive block %s, peer=%d",
+                         request.block_hash.ToString(), pfrom.GetId());
+                return;
+            }
+        }
+
+        const auto proof_start{SteadyClock::now()};
+        const auto proof{g_utreexo_index->LookUpProof(*block_index)};
+        if (!proof) {
+            g_utreexo_index->RecordProofUnavailable();
+            LogDebug(BCLog::NET, "Cannot serve archived Utreexo proof for %s, peer=%d",
+                     request.block_hash.ToString(), pfrom.GetId());
+            return;
+        }
+
+        node::utreexo::ProofMessage response{
+            .block_hash = request.block_hash,
+            .proof_hashes = {},
+            .targets = {},
+            .leaf_data = {},
+        };
+        if (request.RequestsTargets()) response.targets = proof->proof.targets;
+        response.proof_hashes.reserve(proof->proof.hashes.size());
+        for (size_t index{0}; index < proof->proof.hashes.size(); ++index) {
+            if (request.RequestsProofHash(index)) {
+                response.proof_hashes.push_back(proof->proof.hashes[index]);
+            }
+        }
+        response.leaf_data.reserve(proof->leaf_data.size());
+        for (size_t index{0}; index < proof->leaf_data.size(); ++index) {
+            if (request.RequestsLeaf(index)) {
+                response.leaf_data.push_back(
+                    node::utreexo::CompactLeafData::FromLeaf(proof->leaf_data[index]));
+            }
+        }
+
+        const uint64_t response_size{GetSerializeSize(response)};
+        if (response_size > node::utreexo::MAX_PROOF_MESSAGE_SIZE) {
+            g_utreexo_index->RecordProofUnavailable();
+            LogWarning("Utreexo proof for %s is too large to serve (%u bytes)",
+                       request.block_hash.ToString(), response_size);
+            return;
+        }
+        MakeAndPushMessage(pfrom, NetMsgType::UPROOF, response);
+        const uint64_t proof_us{static_cast<uint64_t>(std::max<int64_t>(0,
+            Ticks<std::chrono::microseconds>(SteadyClock::now() - proof_start)))};
+        g_utreexo_index->RecordProofServed(response_size, proof_us);
+        LogDebug(BCLog::NET, "Served Utreexo proof for %s (%u bytes), peer=%d",
+                 request.block_hash.ToString(), response_size, pfrom.GetId());
         return;
     }
 

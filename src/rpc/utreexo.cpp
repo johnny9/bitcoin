@@ -41,7 +41,7 @@ UtreexoIndex& EnsureUtreexoIndex(bool bridge = false)
         throw JSONRPCError(RPC_MISC_ERROR, "Utreexo index is not enabled");
     }
     if (bridge && !g_utreexo_index->IsBridge()) {
-        throw JSONRPCError(RPC_MISC_ERROR, "Utreexo proof RPC requires -utreexo=bridge");
+        throw JSONRPCError(RPC_MISC_ERROR, "Utreexo proof RPC requires -utreexo=bridge or archive");
     }
     return *g_utreexo_index;
 }
@@ -222,13 +222,25 @@ RPCMethod getutreexoinfo()
             {RPCResult::Type::NUM, "best_block_height", "Highest indexed height"},
             {RPCResult::Type::STR_HEX, "best_block_hash", /*optional=*/true, "Highest indexed block"},
             StateResult("state", "Current Stump", /*optional=*/true),
-            {RPCResult::Type::NUM, "proof_retention", "Minimum retained block proof count"},
+            {RPCResult::Type::NUM, "proof_retention", "Minimum retained block proof count (0 means the complete archive)"},
+            {RPCResult::Type::BOOL, "archive", "Whether every indexed block proof is retained"},
+            {RPCResult::Type::OBJ, "proof_service", "Cumulative P2P archive proof service metrics", {
+                {RPCResult::Type::NUM, "requests", "Valid proof requests received"},
+                {RPCResult::Type::NUM, "served", "Proof responses sent"},
+                {RPCResult::Type::NUM, "unavailable", "Requests unavailable or too large"},
+                {RPCResult::Type::NUM, "rate_limited", "Requests rejected by the per-peer limiter"},
+                {RPCResult::Type::NUM, "bytes_served", "Serialized proof payload bytes sent"},
+                {RPCResult::Type::NUM, "average_ms", "Average successful archive read and response construction latency"},
+                {RPCResult::Type::NUM, "max_ms", "Maximum successful archive read and response construction latency"},
+            }},
             {RPCResult::Type::OBJ, "forest", "Disk-backed Forest storage status", {
                 {RPCResult::Type::NUM, "nodes", "Persisted Forest node records"},
                 {RPCResult::Type::NUM, "live_leaves", "Current live leaf lookup records"},
                 {RPCResult::Type::NUM, "cached_nodes", "Forest nodes currently held in memory"},
                 {RPCResult::Type::NUM, "cache_capacity", "Maximum in-memory Forest node count"},
                 {RPCResult::Type::NUM, "retained_undo", "Retained per-block Forest undo records"},
+                {RPCResult::Type::NUM, "archive_bytes", "Allocated proof archive bytes"},
+                {RPCResult::Type::NUM, "archived_proofs", "Sequential active-chain proofs archived"},
                 {RPCResult::Type::OBJ, "cache", "Cumulative node-cache counters", {
                     {RPCResult::Type::NUM, "hits", "Node lookups served from the LRU cache"},
                     {RPCResult::Type::NUM, "misses", "Node lookups requiring a database lookup"},
@@ -306,21 +318,35 @@ RPCMethod getutreexoinfo()
             const bool checkpoint_verified{index.IsCheckpointVerified()};
             const UtreexoStorageInfo storage{index.GetStorageInfo()};
             const UtreexoPerformanceInfo performance{index.GetPerformanceInfo()};
+            const UtreexoProofServiceInfo proof_service{index.GetProofServiceInfo()};
             const node::utreexo::ForestStoreStats& stats{storage.stats};
 
             UniValue result(UniValue::VOBJ);
-            result.pushKV("mode", index.IsBridge() ? "bridge" : "roots");
+            result.pushKV("mode", index.IsArchive() ? "archive" : (index.IsBridge() ? "bridge" : "roots"));
             result.pushKV("synced", synced);
             result.pushKV("best_block_height", summary.best_block_height);
             if (block_hash) result.pushKV("best_block_hash", block_hash->GetHex());
             if (state) result.pushKV("state", StateToJSON(*state));
-            result.pushKV("proof_retention", UTREEXO_PROOF_RETENTION);
+            result.pushKV("proof_retention", index.IsArchive() ? 0 : UTREEXO_PROOF_RETENTION);
+            result.pushKV("archive", index.IsArchive());
+            UniValue proof_service_json(UniValue::VOBJ);
+            proof_service_json.pushKV("requests", proof_service.requests);
+            proof_service_json.pushKV("served", proof_service.served);
+            proof_service_json.pushKV("unavailable", proof_service.unavailable);
+            proof_service_json.pushKV("rate_limited", proof_service.rate_limited);
+            proof_service_json.pushKV("bytes_served", proof_service.bytes_served);
+            proof_service_json.pushKV("average_ms", proof_service.served == 0 ? 0 :
+                static_cast<double>(proof_service.total_us) / proof_service.served / 1'000);
+            proof_service_json.pushKV("max_ms", static_cast<double>(proof_service.max_us) / 1'000);
+            result.pushKV("proof_service", std::move(proof_service_json));
             UniValue forest(UniValue::VOBJ);
             forest.pushKV("nodes", storage.nodes);
             forest.pushKV("live_leaves", storage.live_leaves);
             forest.pushKV("cached_nodes", storage.cached_nodes);
             forest.pushKV("cache_capacity", storage.cache_capacity);
             forest.pushKV("retained_undo", storage.retained_undo);
+            forest.pushKV("archive_bytes", storage.archive_bytes);
+            forest.pushKV("archived_proofs", storage.archived_proofs);
 
             UniValue cache(UniValue::VOBJ);
             cache.pushKV("hits", stats.cache_hits);

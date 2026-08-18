@@ -137,6 +137,7 @@ add_executable(fuzz
   txrequest.cpp
   utreexo_leaf.cpp
   utreexo_stump.cpp
+  utreexo_wire.cpp
   utxo_snapshot.cpp
   utxo_total_supply.cpp
   validation_load_mempool.cpp

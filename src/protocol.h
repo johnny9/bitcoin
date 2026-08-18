@@ -268,6 +268,10 @@ inline constexpr const char* SENDTXRCNCL{"sendtxrcncl"};
  * BIP 434 Peer feature negotiation
  */
 inline constexpr const char* FEATURE{"feature"};
+/** Utreexo inclusion proof for the inputs spent by one block. */
+inline constexpr const char* UPROOF{"uproof"};
+/** Request a Utreexo inclusion proof for one block. */
+inline constexpr const char* GETUPROOF{"getuproof"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -308,6 +312,8 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::WTXIDRELAY,
     NetMsgType::SENDTXRCNCL,
     NetMsgType::FEATURE,
+    NetMsgType::UPROOF,
+    NetMsgType::GETUPROOF,
 })};
 
 inline constexpr size_t MAX_FEATUREID_LENGTH{80};
@@ -340,6 +346,12 @@ enum ServiceFlags : uint64_t {
 
     // NODE_P2P_V2 means the node supports BIP324 transport
     NODE_P2P_V2 = (1 << 11),
+
+    // NODE_UTREEXO means that the node serves proofs for new blocks and
+    // transactions according to the experimental Utreexo peer protocol.
+    NODE_UTREEXO = (1 << 12),
+    // NODE_UTREEXO_ARCHIVE means that the node serves historical block proofs.
+    NODE_UTREEXO_ARCHIVE = (1 << 13),
 
     // Bits 24-31 are reserved for temporary experiments. Just pick a bit that
     // isn't getting used, or one not being used much, and notify the

@@ -561,7 +561,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #endif
     argsman.AddArg("-txindex", strprintf("Maintain a full transaction index, used by the getrawtransaction rpc call (default: %u)", DEFAULT_TXINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain recent proofs and enable proof RPCs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain recent proofs and enable proof RPCs, archive=retain all block proofs and serve Floresta peers; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexocache=<n>", strprintf("Memory budget in MiB for the Utreexo Forest database and bounded node cache (minimum: %d, default: %d)", MIN_UTREEXO_CACHE_MIB, DEFAULT_UTREEXO_CACHE_MIB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index and Forest", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
@@ -1027,8 +1027,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     }
 
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
-    if (utreexo_mode != "0" && utreexo_mode != "roots" && utreexo_mode != "bridge") {
-        return InitError(strprintf(_("Unknown -utreexo mode '%s'. Supported modes are 0, roots, and bridge."), utreexo_mode));
+    if (utreexo_mode != "0" && utreexo_mode != "roots" && utreexo_mode != "bridge" &&
+        utreexo_mode != "archive") {
+        return InitError(strprintf(_("Unknown -utreexo mode '%s'. Supported modes are 0, roots, bridge, and archive."), utreexo_mode));
     }
     const int64_t utreexo_cache_mib{args.GetIntArg("-utreexocache", DEFAULT_UTREEXO_CACHE_MIB)};
     if (utreexo_cache_mib < MIN_UTREEXO_CACHE_MIB ||
@@ -1040,6 +1041,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     // Signal NODE_P2P_V2 if BIP324 v2 transport is enabled.
     if (args.GetBoolArg("-v2transport", DEFAULT_V2_TRANSPORT)) {
         g_local_services = ServiceFlags(g_local_services | NODE_P2P_V2);
+    }
+
+    // Archive mode is the interoperable Floresta proof service. As with
+    // NODE_NETWORK during IBD, requests are ignored until the index catches up
+    // and verifies its compatibility checkpoint.
+    if (utreexo_mode == "archive") {
+        g_local_services = ServiceFlags(g_local_services | NODE_UTREEXO | NODE_UTREEXO_ARCHIVE);
     }
 
     // Signal NODE_COMPACT_FILTERS if peerblockfilters and basic filters index are both enabled.
@@ -1973,13 +1981,14 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }
 
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
-    if (utreexo_mode == "roots" || utreexo_mode == "bridge") {
+    if (utreexo_mode == "roots" || utreexo_mode == "bridge" || utreexo_mode == "archive") {
         const size_t utreexo_cache{static_cast<size_t>(
             args.GetIntArg("-utreexocache", DEFAULT_UTREEXO_CACHE_MIB)) * 1_MiB};
         g_utreexo_index = std::make_unique<UtreexoIndex>(
             interfaces::MakeChain(node), utreexo_cache, chainman.GetParams().GetChainType(),
             false, do_reindex || args.GetBoolArg("-reindex-utreexo", false),
-            utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS,
+            utreexo_mode == "archive" ? UtreexoMode::ARCHIVE :
+                (utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS),
             chainman.GetParams().GetConsensus().signet_challenge);
         node.indexes.emplace_back(g_utreexo_index.get());
     }

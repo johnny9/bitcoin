@@ -16,9 +16,11 @@
 #include <kernel/utreexo/stump.h>
 #include <node/utreexo/block_delta.h>
 #include <node/utreexo/forest_store.h>
+#include <node/utreexo/proof_store.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
+#include <streams.h>
 #include <uint256.h>
 #include <util/fs.h>
 #include <util/log.h>
@@ -30,6 +32,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -44,6 +47,8 @@ constexpr uint8_t DB_FORMAT{'V'};
 constexpr uint8_t DB_CURRENT{'U'};
 constexpr uint8_t DB_DELTA{'D'};
 constexpr uint8_t DB_PROOF{'P'};
+constexpr uint8_t DB_ARCHIVE_CURSOR{'A'};
+constexpr uint8_t DB_ARCHIVE_PROOF{'R'};
 constexpr uint32_t INDEX_FORMAT{2};
 // Keep a second public retention window so every advertised proof remains
 // available across any reorg Core guarantees to retain block data for.
@@ -120,8 +125,16 @@ struct ProofRecord {
     }
 };
 
+struct ArchivePositionRecord {
+    int height{0};
+    node::utreexo::ProofDiskPosition position;
+
+    SERIALIZE_METHODS(ArchivePositionRecord, obj) { READWRITE(obj.height, obj.position); }
+};
+
 auto DeltaKey(const uint256& hash) { return std::pair{DB_DELTA, hash}; }
 auto ProofKey(const uint256& hash) { return std::pair{DB_PROOF, hash}; }
+auto ArchiveProofKey(const uint256& hash) { return std::pair{DB_ARCHIVE_PROOF, hash}; }
 
 StumpRecord ToRecord(const kernel::utreexo::Stump& stump)
 {
@@ -195,6 +208,9 @@ UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_ca
                                            /*f_obfuscate=*/false, /*f_bloom=*/false);
     m_forest = std::make_unique<node::utreexo::ForestStore>(
         path / "forest", forest_cache, f_memory, f_wipe);
+    if (IsArchive()) {
+        m_proof_store = std::make_unique<node::utreexo::ProofStore>(path / "proofs");
+    }
 }
 
 bool UtreexoIndex::ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
@@ -451,6 +467,28 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         return false;
     }
 
+    if (IsArchive()) {
+        FlatFilePos committed_pos{0, 0};
+        const bool have_cursor{m_db->Read(DB_ARCHIVE_CURSOR, committed_pos)};
+        if (block && !have_cursor) {
+            LogError("%s archive history is incomplete; restart with -reindex-utreexo", GetName());
+            return false;
+        }
+        if (const auto recovered{m_proof_store->Recover(committed_pos)}; !recovered) {
+            LogError("Cannot recover %s proof archive: %s", GetName(), recovered.error());
+            return false;
+        }
+        if (block) {
+            ArchivePositionRecord position;
+            if (!m_db->Read(ArchiveProofKey(block->hash), position) ||
+                position.height != block->height || !m_proof_store->Read(position.position)) {
+                LogError("Cannot read committed %s archive proof at height %d", GetName(),
+                         block->height);
+                return false;
+            }
+        }
+    }
+
     if (const auto loaded{m_forest->Load()}; !loaded) {
         LogError("Cannot load %s Forest: %s", GetName(), loaded.error());
         return false;
@@ -572,10 +610,31 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     proof_record.leaves.reserve(delta->deletions.size());
     for (const auto& leaf : delta->deletions) proof_record.leaves.push_back(ToRecord(leaf));
 
+    std::optional<node::utreexo::ProofDiskPosition> archive_position;
+    if (IsArchive()) {
+        DataStream encoded;
+        encoded << proof_record;
+        std::vector<unsigned char> payload(encoded.size());
+        if (!payload.empty()) std::memcpy(payload.data(), encoded.data(), encoded.size());
+        const auto written{m_proof_store->Write(payload)};
+        if (!written) {
+            LogError("Cannot append %s archive proof at height %d: %s", GetName(),
+                     block.height, written.error());
+            return false;
+        }
+        archive_position = *written;
+    }
+
     const auto index_write_start{SteadyClock::now()};
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
     m_db->Write(DeltaKey(block.hash), delta_record);
-    m_db->Write(ProofKey(block.hash), proof_record);
+    if (m_mode == UtreexoMode::BRIDGE) m_db->Write(ProofKey(block.hash), proof_record);
+    if (archive_position) {
+        m_db->Write(ArchiveProofKey(block.hash), ArchivePositionRecord{
+            .height = block.height,
+            .position = *archive_position,
+        });
+    }
     const uint64_t index_write_us{ElapsedMicros(index_write_start)};
     const uint64_t block_us{ElapsedMicros(append_start)};
 
@@ -602,6 +661,13 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 {
     LOCK(m_mutex);
+    if (IsArchive()) {
+        if (const auto committed{m_proof_store->Commit()}; !committed) {
+            LogError("Cannot commit %s proof archive: %s", GetName(), committed.error());
+            return false;
+        }
+        batch.Write(DB_ARCHIVE_CURSOR, m_proof_store->GetNextPosition());
+    }
     batch.Write(DB_FORMAT, INDEX_FORMAT);
     batch.Write(DB_CURRENT, CurrentRecord{
         .block_hash = m_forest->GetBlockHash(),
@@ -689,6 +755,9 @@ UtreexoStorageInfo UtreexoIndex::GetStorageInfo() const
         .cached_nodes = m_forest->CachedNodeCount(),
         .cache_capacity = m_forest->NodeCacheCapacity(),
         .retained_undo = m_forest->UndoCount(),
+        .archive_bytes = m_proof_store ? m_proof_store->DiskUsage() : 0,
+        .archived_proofs = m_proof_store && m_forest->GetHeight() >= 0 ?
+            static_cast<uint64_t>(m_forest->GetHeight()) + 1 : 0,
         .stats = m_forest->GetStats(),
     };
 }
@@ -729,6 +798,36 @@ UtreexoPerformanceInfo UtreexoIndex::GetPerformanceInfo() const
     };
 }
 
+UtreexoProofServiceInfo UtreexoIndex::GetProofServiceInfo() const
+{
+    LOCK(m_mutex);
+    return m_proof_service;
+}
+
+void UtreexoIndex::RecordProofServed(uint64_t bytes, uint64_t elapsed_us)
+{
+    LOCK(m_mutex);
+    ++m_proof_service.requests;
+    ++m_proof_service.served;
+    m_proof_service.bytes_served += bytes;
+    m_proof_service.total_us += elapsed_us;
+    m_proof_service.max_us = std::max(m_proof_service.max_us, elapsed_us);
+}
+
+void UtreexoIndex::RecordProofUnavailable()
+{
+    LOCK(m_mutex);
+    ++m_proof_service.requests;
+    ++m_proof_service.unavailable;
+}
+
+void UtreexoIndex::RecordProofRateLimited()
+{
+    LOCK(m_mutex);
+    ++m_proof_service.requests;
+    ++m_proof_service.rate_limited;
+}
+
 bool UtreexoIndex::IsCheckpointVerified() const
 {
     LOCK(m_mutex);
@@ -737,8 +836,20 @@ bool UtreexoIndex::IsCheckpointVerified() const
 
 bool UtreexoIndex::CanServeProofs() const
 {
+    const IndexSummary summary{GetSummary()};
     LOCK(m_mutex);
-    return IsBridge() && m_checkpoint_verified;
+    return IsBridge() && summary.synced && m_checkpoint_verified &&
+        summary.best_block_hash == m_forest->GetBlockHash();
+}
+
+bool UtreexoIndex::CanServeArchiveProofs() const
+{
+    if (!IsArchive() || !CanServeProofs()) return false;
+    LOCK(m_mutex);
+    ArchivePositionRecord position;
+    return m_forest->GetHeight() >= 0 &&
+        m_db->Read(ArchiveProofKey(m_forest->GetBlockHash()), position) &&
+        position.height == m_forest->GetHeight();
 }
 
 std::optional<uint256> UtreexoIndex::GetCurrentBlockHash() const
@@ -755,7 +866,24 @@ std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
     if (!IsBridge() || !m_checkpoint_verified) return std::nullopt;
 
     ProofRecord proof_record;
-    if (!m_db->Read(ProofKey(block_index.GetBlockHash()), proof_record)) return std::nullopt;
+    if (IsArchive()) {
+        ArchivePositionRecord position;
+        if (!m_db->Read(ArchiveProofKey(block_index.GetBlockHash()), position) ||
+            position.height != block_index.nHeight) {
+            return std::nullopt;
+        }
+        const auto payload{m_proof_store->Read(position.position)};
+        if (!payload) return std::nullopt;
+        try {
+            DataStream encoded{std::span<const uint8_t>{payload->data(), payload->size()}};
+            encoded >> proof_record;
+            if (!encoded.empty()) return std::nullopt;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    } else if (!m_db->Read(ProofKey(block_index.GetBlockHash()), proof_record)) {
+        return std::nullopt;
+    }
     BlockRecord block_record;
     if (!index_util::LookUpOne(
             *m_db, interfaces::BlockRef{block_index.GetBlockHash(), block_index.nHeight}, block_record)) {
@@ -782,13 +910,17 @@ std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
         .targets = std::move(proof_record.targets),
         .hashes = std::move(proof_record.hashes),
     };
-    DeltaRecord delta_record;
-    if (!m_db->Read(DeltaKey(block_index.GetBlockHash()), delta_record) ||
-        delta_record.height != block_index.nHeight) {
-        return std::nullopt;
+    if (IsArchive()) {
+        if (!ToStump(parent_record).Verify(deletions, proof)) return std::nullopt;
+    } else {
+        DeltaRecord delta_record;
+        if (!m_db->Read(DeltaKey(block_index.GetBlockHash()), delta_record) ||
+            delta_record.height != block_index.nHeight) {
+            return std::nullopt;
+        }
+        const auto updated{ToStump(parent_record).Update(deletions, delta_record.additions, proof)};
+        if (!updated || !Matches(*updated, block_record.state)) return std::nullopt;
     }
-    const auto updated{ToStump(parent_record).Update(deletions, delta_record.additions, proof)};
-    if (!updated || !Matches(*updated, block_record.state)) return std::nullopt;
 
     return UtreexoBlockProof{
         .block_hash = block_index.GetBlockHash(),

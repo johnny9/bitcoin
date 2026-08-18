@@ -12,6 +12,7 @@
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/proof.h>
 #include <node/utreexo/forest_store.h>
+#include <node/utreexo/proof_store.h>
 #include <primitives/transaction.h>
 #include <sync.h>
 #include <uint256.h>
@@ -40,6 +41,7 @@ inline constexpr int64_t MAX_UTREEXO_CACHE_MIB{16384};
 enum class UtreexoMode {
     ROOTS,
     BRIDGE,
+    ARCHIVE,
 };
 
 struct UtreexoState {
@@ -71,6 +73,8 @@ struct UtreexoStorageInfo {
     size_t cached_nodes{0};
     size_t cache_capacity{0};
     size_t retained_undo{0};
+    uint64_t archive_bytes{0};
+    uint64_t archived_proofs{0};
     node::utreexo::ForestStoreStats stats;
 };
 
@@ -93,16 +97,28 @@ struct UtreexoPerformanceInfo {
     int64_t eta_seconds{-1};
 };
 
+struct UtreexoProofServiceInfo {
+    uint64_t requests{0};
+    uint64_t served{0};
+    uint64_t unavailable{0};
+    uint64_t rate_limited{0};
+    uint64_t bytes_served{0};
+    uint64_t total_us{0};
+    uint64_t max_us{0};
+};
+
 /**
  * Index validated blocks into the Utreexo accumulator and retain the Stump at
  * every indexed block. Bridge mode additionally exposes current and retained
- * block proofs while roots mode keeps proof serving disabled.
+ * block proofs, archive mode retains every block proof, and roots mode keeps
+ * proof serving disabled.
  */
 class UtreexoIndex final : public BaseIndex
 {
 private:
     std::unique_ptr<BaseIndex::DB> m_db;
     std::unique_ptr<node::utreexo::ForestStore> m_forest;
+    std::unique_ptr<node::utreexo::ProofStore> m_proof_store;
     const UtreexoMode m_mode;
     const std::optional<kernel::utreexo::Checkpoint> m_checkpoint;
     mutable Mutex m_mutex;
@@ -130,6 +146,7 @@ private:
     double m_last_db_growth_bytes_per_second GUARDED_BY(m_mutex){0};
     uint64_t m_last_db_bytes GUARDED_BY(m_mutex){0};
     node::utreexo::ForestStoreStats m_last_forest_stats GUARDED_BY(m_mutex);
+    UtreexoProofServiceInfo m_proof_service GUARDED_BY(m_mutex);
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
     bool PruneRecoveryRecords(CDBBatch& batch, const uint256& committed_hash,
@@ -155,14 +172,20 @@ public:
 
     interfaces::Chain::NotifyOptions CustomOptions() override;
 
-    bool IsBridge() const { return m_mode == UtreexoMode::BRIDGE; }
+    bool IsBridge() const { return m_mode == UtreexoMode::BRIDGE || m_mode == UtreexoMode::ARCHIVE; }
+    bool IsArchive() const { return m_mode == UtreexoMode::ARCHIVE; }
     bool IsCheckpointVerified() const;
     bool CanServeProofs() const;
+    bool CanServeArchiveProofs() const;
     const std::optional<kernel::utreexo::Checkpoint>& GetCheckpoint() const { return m_checkpoint; }
     std::optional<uint256> GetCurrentBlockHash() const;
     std::optional<UtreexoState> GetCurrentState() const;
     UtreexoStorageInfo GetStorageInfo() const;
     UtreexoPerformanceInfo GetPerformanceInfo() const;
+    UtreexoProofServiceInfo GetProofServiceInfo() const;
+    void RecordProofServed(uint64_t bytes, uint64_t elapsed_us);
+    void RecordProofUnavailable();
+    void RecordProofRateLimited();
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;
     std::optional<UtreexoBlockProof> LookUpProof(const CBlockIndex& block_index) const;
     util::Expected<UtreexoTxProof, std::string> ProveTransaction(const CTransaction& tx) const;

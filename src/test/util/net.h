@@ -126,6 +126,8 @@ inline constexpr ServiceFlags ALL_SERVICE_FLAGS[]{
     NODE_COMPACT_FILTERS,
     NODE_NETWORK_LIMITED,
     NODE_P2P_V2,
+    NODE_UTREEXO,
+    NODE_UTREEXO_ARCHIVE,
 };
 
 inline constexpr NetPermissionFlags ALL_NET_PERMISSION_FLAGS[]{
