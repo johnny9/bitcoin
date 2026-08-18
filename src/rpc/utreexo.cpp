@@ -224,14 +224,14 @@ RPCMethod getutreexoinfo()
             StateResult("state", "Current Stump", /*optional=*/true),
             {RPCResult::Type::NUM, "proof_retention", "Minimum retained block proof count (0 means the complete archive)"},
             {RPCResult::Type::BOOL, "archive", "Whether every indexed block proof is retained"},
-            {RPCResult::Type::OBJ, "proof_service", "Cumulative P2P archive proof service metrics", {
+            {RPCResult::Type::OBJ, "proof_service", "Cumulative P2P proof service metrics", {
                 {RPCResult::Type::NUM, "requests", "Valid proof requests received"},
                 {RPCResult::Type::NUM, "served", "Proof responses sent"},
                 {RPCResult::Type::NUM, "unavailable", "Requests unavailable or too large"},
                 {RPCResult::Type::NUM, "rate_limited", "Requests rejected by the per-peer limiter"},
                 {RPCResult::Type::NUM, "bytes_served", "Serialized proof payload bytes sent"},
-                {RPCResult::Type::NUM, "average_ms", "Average successful archive read and response construction latency"},
-                {RPCResult::Type::NUM, "max_ms", "Maximum successful archive read and response construction latency"},
+                {RPCResult::Type::NUM, "average_ms", "Average successful proof lookup and response construction latency"},
+                {RPCResult::Type::NUM, "max_ms", "Maximum successful proof lookup and response construction latency"},
             }},
             {RPCResult::Type::OBJ, "forest", "Disk-backed Forest storage status", {
                 {RPCResult::Type::NUM, "nodes", "Persisted Forest node records"},

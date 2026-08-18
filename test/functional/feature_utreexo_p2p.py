@@ -101,11 +101,11 @@ class UtreexoP2PTest(BitcoinTestFramework):
             raise RuntimeError(decoded["error"])
         return decoded["result"]
 
-    def run_floresta_daemon(self, daemon, wallet):
+    def run_floresta_daemon(self, daemon, wallet, data_dir=None, extend_before_sync=False):
         node = self.nodes[0]
         rpc_bind = rpc_port(10)
-        data_dir = Path(self.options.tmpdir) / "floresta-node"
-        data_dir.mkdir()
+        data_dir = data_dir or Path(self.options.tmpdir) / "floresta-node"
+        data_dir.mkdir(exist_ok=True)
         command = [
             daemon,
             "--network", "regtest",
@@ -132,6 +132,11 @@ class UtreexoP2PTest(BitcoinTestFramework):
                     and info["bestblockhash"] == node.getbestblockhash()
                 )
 
+            if extend_before_sync:
+                wallet.send_self_transfer(from_node=node)
+                self.generate(wallet, 1)
+                self.wait_for_index()
+
             self.wait_until(synced, timeout=180)
             # Floresta publishes the validated tip just before its IBD state
             # machine switches to running mode. An inv received in that short
@@ -142,10 +147,11 @@ class UtreexoP2PTest(BitcoinTestFramework):
                 and "IBD is finished" in floresta_log.read_text(encoding="utf8"),
                 timeout=30,
             )
-            wallet.send_self_transfer(from_node=node)
-            self.generate(wallet, 1)
-            self.wait_for_index()
-            self.wait_until(synced, timeout=60)
+            if not extend_before_sync:
+                wallet.send_self_transfer(from_node=node)
+                self.generate(wallet, 1)
+                self.wait_for_index()
+                self.wait_until(synced, timeout=60)
             assert_equal(self.floresta_rpc(rpc_bind, "getblockcount"), node.getblockcount())
             self.floresta_rpc(rpc_bind, "stop")
             process.wait(timeout=30)
@@ -157,6 +163,7 @@ class UtreexoP2PTest(BitcoinTestFramework):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=10)
+        return data_dir
 
     def run_test(self):
         node = self.nodes[0]
@@ -305,9 +312,11 @@ class UtreexoP2PTest(BitcoinTestFramework):
             }), encoding="utf8")
             subprocess.run([checker, "--wire-proof", fixture], check=True)
 
-        if daemon := os.environ.get("FLORESTA_DAEMON"):
+        daemon = os.environ.get("FLORESTA_DAEMON")
+        floresta_data_dir = None
+        if daemon:
             self.log.info("Sync an unmodified Floresta daemon exclusively from this Core node")
-            self.run_floresta_daemon(daemon, wallet)
+            floresta_data_dir = self.run_floresta_daemon(daemon, wallet)
 
         self.log.info("Follow a two-block reorg without serving orphaned archive entries")
         orphan_tip = node.getbestblockhash()
@@ -338,6 +347,33 @@ class UtreexoP2PTest(BitcoinTestFramework):
         peer.last_message.pop("uproof", None)
         peer.send_and_ping(msg_getuproof(block_hash=int(orphan_tip, 16)))
         assert "uproof" not in peer.last_message
+
+        self.log.info("Advertise current-proof service and serve retained proofs in bridge mode")
+        self.restart_node(0, ["-utreexo=bridge", "-reindex-utreexo"])
+        self.wait_for_index()
+        bridge_info = node.getutreexoinfo()
+        assert_equal(bridge_info["mode"], "bridge")
+        assert_equal(bridge_info["archive"], False)
+        assert_equal(bridge_info["serving"], True)
+        assert_equal(bridge_info["proof_retention"], 288)
+        bridge_peer = node.add_p2p_connection(
+            P2PInterface(), services=P2P_SERVICES | NODE_UTREEXO)
+        assert bridge_peer.nServices & NODE_UTREEXO
+        assert not bridge_peer.nServices & NODE_UTREEXO_ARCHIVE
+        bridge_rpc = node.getutreexoproof(replacement_tip)
+        bridge_response = self.request(bridge_peer, replacement_tip)
+        assert_equal(bridge_response.block_hash, int(replacement_tip, 16))
+        assert_equal(
+            [value.hex() for value in bridge_response.proof_hashes],
+            bridge_rpc["proof"]["hashes"],
+        )
+        assert_equal(bridge_response.targets, bridge_rpc["proof"]["targets"])
+        assert_equal(len(bridge_response.leaf_data), len(bridge_rpc["leaf_data"]))
+
+        if daemon:
+            self.log.info("Resume unmodified Floresta and follow a spending block from the bridge")
+            self.run_floresta_daemon(
+                daemon, wallet, floresta_data_dir, extend_before_sync=True)
 
 
 if __name__ == "__main__":

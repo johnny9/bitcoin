@@ -561,7 +561,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #endif
     argsman.AddArg("-txindex", strprintf("Maintain a full transaction index, used by the getrawtransaction rpc call (default: %u)", DEFAULT_TXINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain recent proofs and enable proof RPCs, archive=retain all block proofs and serve Floresta peers; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain and serve recent proofs, archive=retain and serve all block proofs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexocache=<n>", strprintf("Memory budget in MiB for the Utreexo Forest database and bounded node cache (minimum: %d, default: %d)", MIN_UTREEXO_CACHE_MIB, DEFAULT_UTREEXO_CACHE_MIB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index and Forest", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
@@ -1043,11 +1043,14 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         g_local_services = ServiceFlags(g_local_services | NODE_P2P_V2);
     }
 
-    // Archive mode is the interoperable Floresta proof service. As with
-    // NODE_NETWORK during IBD, requests are ignored until the index catches up
-    // and verifies its compatibility checkpoint.
+    // Bridge and archive modes serve current Utreexo proofs. Archive mode also
+    // serves historical proofs. As with NODE_NETWORK during IBD, requests are
+    // ignored until the index catches up and verifies its compatibility checkpoint.
+    if (utreexo_mode == "bridge" || utreexo_mode == "archive") {
+        g_local_services = ServiceFlags(g_local_services | NODE_UTREEXO);
+    }
     if (utreexo_mode == "archive") {
-        g_local_services = ServiceFlags(g_local_services | NODE_UTREEXO | NODE_UTREEXO_ARCHIVE);
+        g_local_services = ServiceFlags(g_local_services | NODE_UTREEXO_ARCHIVE);
     }
 
     // Signal NODE_COMPACT_FILTERS if peerblockfilters and basic filters index are both enabled.

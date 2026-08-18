@@ -138,7 +138,9 @@ def main() -> None:
     stump_fixture = repository / "src" / "test" / "data" / "utreexo_stump.json"
     checkpoint_fixture = repository / "src" / "test" / "data" / "utreexo_checkpoints.json"
     checker = Path(__file__).with_suffix(".rs")
-    target_dir = repository / "build-utreexo" / "floresta-compat-target"
+    target_root = repository / "build-utreexo" / "floresta-compat-target"
+    checker_target = target_root / "checker"
+    daemon_target = target_root / "daemon"
     default_core_test = repository / "build-utreexo" / "bin" / "test_bitcoin"
     core_test = (args.core_test or default_core_test).resolve()
     check_fixtures(leaf_fixture, stump_fixture, checkpoint_fixture)
@@ -176,7 +178,7 @@ def main() -> None:
             if not utreexod_checker.is_file():
                 raise SystemExit(f"utreexod checker binary not found at {utreexod_checker}")
             environment["UTREEXOD_WIRE_CHECKER"] = str(utreexod_checker)
-        environment["CARGO_TARGET_DIR"] = str(target_dir)
+        environment["CARGO_TARGET_DIR"] = str(checker_target)
         environment.setdefault("CARGO_INCREMENTAL", "0")
         environment.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
         depends_prefixes = [
@@ -202,6 +204,8 @@ def main() -> None:
         )
 
         if args.functional_config:
+            daemon_environment = environment.copy()
+            daemon_environment["CARGO_TARGET_DIR"] = str(daemon_target)
             daemon_build = [
                 "cargo",
                 "build",
@@ -215,11 +219,11 @@ def main() -> None:
                 "-p",
                 "florestad",
             ])
-            run(daemon_build, env=environment)
-            checker_binary = target_dir / "debug" / "bitcoin-core-floresta-compat"
+            run(daemon_build, env=daemon_environment)
+            checker_binary = checker_target / "debug" / "bitcoin-core-floresta-compat"
             if not checker_binary.is_file():
                 raise SystemExit(f"Floresta checker binary not found at {checker_binary}")
-            daemon_binary = target_dir / "debug" / "florestad"
+            daemon_binary = daemon_target / "debug" / "florestad"
             if not daemon_binary.is_file():
                 raise SystemExit(f"Floresta daemon binary not found at {daemon_binary}")
             environment["UTREEXO_FLORESTA_CHECKER"] = str(checker_binary)

@@ -5465,10 +5465,10 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         vRecv >> request;
         if (!vRecv.empty()) throw std::ios_base::failure("trailing getuproof data");
 
-        if (!(peer.m_our_services & NODE_UTREEXO_ARCHIVE) || !g_utreexo_index ||
-            !g_utreexo_index->CanServeArchiveProofs()) {
+        if (!(peer.m_our_services & NODE_UTREEXO) || !g_utreexo_index ||
+            !g_utreexo_index->CanServeProofs()) {
             if (g_utreexo_index) g_utreexo_index->RecordProofUnavailable();
-            LogDebug(BCLog::NET, "Ignoring getuproof while the archive is unavailable, peer=%d",
+            LogDebug(BCLog::NET, "Ignoring getuproof while proof serving is unavailable, peer=%d",
                      pfrom.GetId());
             return;
         }
@@ -5497,7 +5497,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         const auto proof{g_utreexo_index->LookUpProof(*block_index)};
         if (!proof) {
             g_utreexo_index->RecordProofUnavailable();
-            LogDebug(BCLog::NET, "Cannot serve archived Utreexo proof for %s, peer=%d",
+            LogDebug(BCLog::NET, "Cannot serve Utreexo proof for %s, peer=%d",
                      request.block_hash.ToString(), pfrom.GetId());
             return;
         }
