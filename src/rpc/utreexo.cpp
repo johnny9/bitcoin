@@ -52,6 +52,10 @@ UtreexoIndex& EnsureSyncedBridge()
     if (!index.BlockUntilSyncedToCurrentChain()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Utreexo index is not synced to the active chain");
     }
+    if (!index.IsCheckpointVerified()) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+                           "Utreexo compatibility checkpoint has not been verified");
+    }
     return index;
 }
 
@@ -214,6 +218,13 @@ RPCMethod getutreexoinfo()
             {RPCResult::Type::STR_HEX, "best_block_hash", /*optional=*/true, "Highest indexed block"},
             StateResult("state", "Current Stump", /*optional=*/true),
             {RPCResult::Type::NUM, "proof_retention", "Minimum retained block proof count"},
+            {RPCResult::Type::BOOL, "checkpoint_required", "Whether this network has a pinned compatibility checkpoint"},
+            {RPCResult::Type::BOOL, "checkpoint_verified", "Whether the indexed state passed the compatibility checkpoint"},
+            {RPCResult::Type::OBJ, "checkpoint", /*optional=*/true, "Pinned compatibility checkpoint", {
+                {RPCResult::Type::NUM, "height", "Checkpoint height"},
+                {RPCResult::Type::STR_HEX, "blockhash", "Checkpoint block hash"},
+                StateResult("state", "Expected checkpoint Stump"),
+            }},
             {RPCResult::Type::BOOL, "serving", "Whether proof RPCs are ready"},
         }},
         RPCExamples{HelpExampleCli("getutreexoinfo", "")},
@@ -223,6 +234,8 @@ RPCMethod getutreexoinfo()
             const IndexSummary summary{index.GetSummary()};
             const std::optional<UtreexoState> state{index.GetCurrentState()};
             const std::optional<uint256> block_hash{index.GetCurrentBlockHash()};
+            const auto& checkpoint{index.GetCheckpoint()};
+            const bool checkpoint_verified{index.IsCheckpointVerified()};
 
             UniValue result(UniValue::VOBJ);
             result.pushKV("mode", index.IsBridge() ? "bridge" : "roots");
@@ -231,7 +244,19 @@ RPCMethod getutreexoinfo()
             if (block_hash) result.pushKV("best_block_hash", block_hash->GetHex());
             if (state) result.pushKV("state", StateToJSON(*state));
             result.pushKV("proof_retention", UTREEXO_PROOF_RETENTION);
-            result.pushKV("serving", index.IsBridge() && synced);
+            result.pushKV("checkpoint_required", checkpoint.has_value());
+            result.pushKV("checkpoint_verified", checkpoint_verified);
+            if (checkpoint) {
+                UniValue checkpoint_json(UniValue::VOBJ);
+                checkpoint_json.pushKV("height", checkpoint->height);
+                checkpoint_json.pushKV("blockhash", checkpoint->block_hash.GetHex());
+                checkpoint_json.pushKV("state", StateToJSON(UtreexoState{
+                    .num_leaves = checkpoint->stump.num_leaves,
+                    .roots = checkpoint->stump.roots,
+                }));
+                result.pushKV("checkpoint", std::move(checkpoint_json));
+            }
+            result.pushKV("serving", index.CanServeProofs() && synced);
             return result;
         },
     };

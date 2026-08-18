@@ -126,6 +126,7 @@ add_executable(test_bitcoin
   txvalidationcache_tests.cpp
   uint256_tests.cpp
   utreexo_block_tests.cpp
+  utreexo_checkpoint_tests.cpp
   utreexo_forest_tests.cpp
   utreexo_leaf_tests.cpp
   utreexo_forest_store_tests.cpp
@@ -158,6 +159,7 @@ target_json_data_sources(test_bitcoin
   data/siphash.json
   data/tx_invalid.json
   data/tx_valid.json
+  data/utreexo_checkpoints.json
   data/utreexo_leaf.json
   data/utreexo_stump.json
 )

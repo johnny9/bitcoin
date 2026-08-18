@@ -85,13 +85,16 @@ serde_json = "=1.0.150"
     return manifest_path
 
 
-def check_fixtures(leaf_fixture: Path, stump_fixture: Path) -> None:
+def check_fixtures(leaf_fixture: Path, stump_fixture: Path, checkpoint_fixture: Path) -> None:
     data = json.loads(leaf_fixture.read_text(encoding="utf8"))
     if not data or data[0].get("floresta_commit") != FLORESTA_REVISION:
         raise SystemExit("leaf fixture and integration-test Floresta revisions differ")
     stump_data = json.loads(stump_fixture.read_text(encoding="utf8"))
     if not stump_data or stump_data[0].get("floresta_commit") != FLORESTA_REVISION:
         raise SystemExit("Stump fixture and integration-test Floresta revisions differ")
+    checkpoint_data = json.loads(checkpoint_fixture.read_text(encoding="utf8"))
+    if not checkpoint_data or checkpoint_data[0].get("floresta_commit") != FLORESTA_REVISION:
+        raise SystemExit("checkpoint fixture and integration-test Floresta revisions differ")
 
 
 def main() -> None:
@@ -126,11 +129,12 @@ def main() -> None:
     repository = Path(__file__).resolve().parents[2]
     leaf_fixture = repository / "src" / "test" / "data" / "utreexo_leaf.json"
     stump_fixture = repository / "src" / "test" / "data" / "utreexo_stump.json"
+    checkpoint_fixture = repository / "src" / "test" / "data" / "utreexo_checkpoints.json"
     checker = Path(__file__).with_suffix(".rs")
     target_dir = repository / "build-utreexo" / "floresta-compat-target"
     default_core_test = repository / "build-utreexo" / "bin" / "test_bitcoin"
     core_test = (args.core_test or default_core_test).resolve()
-    check_fixtures(leaf_fixture, stump_fixture)
+    check_fixtures(leaf_fixture, stump_fixture, checkpoint_fixture)
     if not core_test.is_file():
         raise SystemExit(f"Core test binary not found at {core_test}; build test_bitcoin first")
 
@@ -155,6 +159,7 @@ def main() -> None:
                 "--",
                 str(leaf_fixture),
                 str(stump_fixture),
+                str(checkpoint_fixture),
                 str(differential_fixture),
             ]
         )
@@ -166,7 +171,7 @@ def main() -> None:
         run(
             [
                 str(core_test),
-            "--run_test=utreexo_stump_tests,utreexo_forest_tests,utreexo_forest_store_tests",
+                "--run_test=utreexo_checkpoint_tests,utreexo_stump_tests,utreexo_forest_tests,utreexo_forest_store_tests",
                 "--log_level=message",
             ],
             env=environment,

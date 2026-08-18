@@ -24,7 +24,8 @@ BOOST_AUTO_TEST_SUITE(utreexoindex_tests)
 
 BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
 {
-    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, /*f_memory=*/true};
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                       /*f_memory=*/true};
     BOOST_REQUIRE(index.Init());
     index.Sync();
 
@@ -89,7 +90,8 @@ BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
 
 BOOST_FIXTURE_TEST_CASE(bridge_block_proofs, TestChain100Setup)
 {
-    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, /*f_memory=*/true,
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                       /*f_memory=*/true,
                        /*f_wipe=*/false, UtreexoMode::BRIDGE};
     BOOST_REQUIRE(index.Init());
     index.Sync();
@@ -118,6 +120,26 @@ BOOST_FIXTURE_TEST_CASE(bridge_block_proofs, TestChain100Setup)
         BOOST_CHECK(proof->leaf_data.empty());
         parent = *state;
     }
+    index.Stop();
+}
+
+BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
+{
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, ChainType::MAIN,
+                       /*f_memory=*/true, /*f_wipe=*/false, UtreexoMode::BRIDGE};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+
+    const CBlockIndex* tip;
+    {
+        LOCK(cs_main);
+        tip = m_node.chainman->ActiveChain().Tip();
+    }
+    BOOST_REQUIRE(index.GetCheckpoint());
+    BOOST_CHECK_GT(index.GetCheckpoint()->height, tip->nHeight);
+    BOOST_CHECK(!index.IsCheckpointVerified());
+    BOOST_CHECK(!index.CanServeProofs());
+    BOOST_CHECK(!index.LookUpProof(*tip));
     index.Stop();
 }
 

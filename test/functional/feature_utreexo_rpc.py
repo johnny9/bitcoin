@@ -44,6 +44,8 @@ class UtreexoRPCTest(BitcoinTestFramework):
         info = node.getutreexoinfo()
         assert_equal(info["mode"], "bridge")
         assert_equal(info["serving"], True)
+        assert_equal(info["checkpoint_required"], False)
+        assert_equal(info["checkpoint_verified"], True)
         assert_equal(info["best_block_height"], node.getblockcount())
         assert_equal(info["best_block_hash"], node.getbestblockhash())
         roots = node.getutreexoroots(node.getblockcount())

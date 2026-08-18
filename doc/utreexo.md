@@ -16,6 +16,11 @@ The initial implementation is based on:
 Any incompatible change in those drafts requires an explicit profile change and new
 cross-implementation vectors.
 
+The safety checkpoints in this profile are copied from the pinned Floresta revision, not
+silently updated to a newer release. Mainnet is pinned at height 939,969 and default signet at
+height 296,870. The block hash, `NumLeaves`, and ordered roots are independently represented in
+`utreexo_checkpoints.json` and checked by both Core and Floresta tests.
+
 ## Leaf commitment
 
 `LeafData` is the full committed preimage. `CompactLeafData` will be a distinct wire
@@ -148,6 +153,13 @@ same committed state.
 serving only after the index has caught up to Core's validated active-chain tip. It does not
 change Core's UTXO set, mempool validation, block validation, or mining behavior.
 
+On mainnet and default signet, indexing from genesis must pass the pinned compatibility
+checkpoint before proof serving is enabled. A block-hash, leaf-count, or root mismatch stops the
+index instead of allowing it to serve an incompatible Forest. Startup beyond the checkpoint
+rechecks the immutable checkpoint record and its ancestor block hash. Custom signets, testnet3,
+testnet4, and regtest currently have no non-genesis compatibility checkpoint and report that no
+gate is required.
+
 The bridge stores each indexed block's canonical deletion targets, sibling hashes, and full
 committed deletion leaves. It exposes:
 
@@ -174,5 +186,6 @@ revision. Floresta reconstructs and hashes every full leaf, derives additions fr
 Bitcoin block, verifies the proof with rustreexo, updates its production Stump, and compares the
 resulting leaf count and roots with Core's response.
 
-P2P message IDs, service bits, compact proof-leaf compression, AssumeUtreexo checkpoints, and
-permanent wire encodings remain outside this experimental RPC-first bridge profile.
+P2P message IDs, service bits, compact proof-leaf compression, trusted AssumeUtreexo snapshot
+bootstrapping, and permanent wire encodings remain outside this experimental RPC-first bridge
+profile.

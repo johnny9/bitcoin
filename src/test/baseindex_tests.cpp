@@ -57,7 +57,8 @@ static const std::vector<std::pair<std::string, IndexFactory>> INDEX_FACTORIES{
     {"blockfilterindex", [](node::NodeContext& node) -> std::unique_ptr<BaseIndex> {
         return std::make_unique<BlockFilterIndex>(interfaces::MakeChain(node), BlockFilterType::BASIC, /*n_cache_size=*/1_MiB); }},
     {"utreexo", [](node::NodeContext& node) -> std::unique_ptr<BaseIndex> {
-        return std::make_unique<UtreexoIndex>(interfaces::MakeChain(node), /*n_cache_size=*/1_MiB); }},
+        return std::make_unique<UtreexoIndex>(interfaces::MakeChain(node),
+                                             /*n_cache_size=*/1_MiB, ChainType::REGTEST); }},
 };
 
 // Tests of generic BaseIndex functionality that is independent of which

@@ -7,6 +7,7 @@
 
 #include <index/base.h>
 #include <interfaces/chain.h>
+#include <kernel/utreexo/checkpoint.h>
 #include <kernel/utreexo/hash.h>
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/proof.h>
@@ -14,12 +15,14 @@
 #include <primitives/transaction.h>
 #include <sync.h>
 #include <uint256.h>
+#include <util/chaintype.h>
 #include <util/expected.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -67,9 +70,13 @@ private:
     std::unique_ptr<BaseIndex::DB> m_db;
     std::unique_ptr<node::utreexo::ForestStore> m_forest;
     const UtreexoMode m_mode;
+    const std::optional<kernel::utreexo::Checkpoint> m_checkpoint;
     mutable Mutex m_mutex;
+    bool m_checkpoint_verified GUARDED_BY(m_mutex){false};
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
+    bool ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
+        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool AllowPrune() const override { return true; }
 
 protected:
@@ -81,12 +88,16 @@ protected:
 
 public:
     explicit UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
-                          bool f_memory = false, bool f_wipe = false,
-                          UtreexoMode mode = UtreexoMode::ROOTS);
+                          ChainType chain_type, bool f_memory = false, bool f_wipe = false,
+                          UtreexoMode mode = UtreexoMode::ROOTS,
+                          std::span<const unsigned char> signet_challenge = {});
 
     interfaces::Chain::NotifyOptions CustomOptions() override;
 
     bool IsBridge() const { return m_mode == UtreexoMode::BRIDGE; }
+    bool IsCheckpointVerified() const;
+    bool CanServeProofs() const;
+    const std::optional<kernel::utreexo::Checkpoint>& GetCheckpoint() const { return m_checkpoint; }
     std::optional<uint256> GetCurrentBlockHash() const;
     std::optional<UtreexoState> GetCurrentState() const;
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;

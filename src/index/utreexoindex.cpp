@@ -11,6 +11,7 @@
 #include <index/db_key.h>
 #include <interfaces/chain.h>
 #include <interfaces/types.h>
+#include <kernel/utreexo/checkpoint.h>
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/stump.h>
 #include <node/utreexo/block_delta.h>
@@ -148,8 +149,12 @@ std::vector<kernel::utreexo::Hash> HashLeaves(const std::vector<kernel::utreexo:
 std::unique_ptr<UtreexoIndex> g_utreexo_index;
 
 UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
-                           bool f_memory, bool f_wipe, UtreexoMode mode)
-    : BaseIndex(std::move(chain), "utreexo", "utreexoidx"), m_mode{mode}
+                           ChainType chain_type, bool f_memory, bool f_wipe, UtreexoMode mode,
+                           std::span<const unsigned char> signet_challenge)
+    : BaseIndex(std::move(chain), "utreexo", "utreexoidx"),
+      m_mode{mode},
+      m_checkpoint{kernel::utreexo::GetCompatibilityCheckpoint(chain_type, signet_challenge)},
+      m_checkpoint_verified{!m_checkpoint}
 {
     const fs::path path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};
     fs::create_directories(path);
@@ -159,6 +164,40 @@ UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_ca
                                            /*f_obfuscate=*/false, /*f_bloom=*/false);
     m_forest = std::make_unique<node::utreexo::ForestStore>(
         path / "forest", forest_cache, f_memory, f_wipe);
+}
+
+bool UtreexoIndex::ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
+{
+    m_checkpoint_verified = !m_checkpoint;
+    if (!m_checkpoint || !block || block->height < m_checkpoint->height) return true;
+
+    uint256 checkpoint_hash;
+    if (!m_chain->findAncestorByHeight(
+            block->hash, m_checkpoint->height, interfaces::FoundBlock().hash(checkpoint_hash))) {
+        LogError("Cannot find %s compatibility checkpoint ancestor at height %d",
+                 GetName(), m_checkpoint->height);
+        return false;
+    }
+    if (checkpoint_hash != m_checkpoint->block_hash) {
+        LogError("%s compatibility checkpoint block mismatch at height %d", GetName(),
+                 m_checkpoint->height);
+        return false;
+    }
+
+    BlockRecord record;
+    if (!index_util::LookUpOne(*m_db,
+            interfaces::BlockRef{checkpoint_hash, m_checkpoint->height}, record)) {
+        LogError("Cannot read %s compatibility checkpoint state at height %d", GetName(),
+                 m_checkpoint->height);
+        return false;
+    }
+    if (!Matches(m_checkpoint->stump, record.state)) {
+        LogError("%s compatibility checkpoint roots differ at height %d", GetName(),
+                 m_checkpoint->height);
+        return false;
+    }
+    m_checkpoint_verified = true;
+    return true;
 }
 
 bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& block)
@@ -251,7 +290,7 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         return false;
     }
 
-    return true;
+    return ValidateCheckpoint(block);
 }
 
 bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
@@ -302,6 +341,22 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         return false;
     }
     entry.state = ToRecord(m_forest->GetStump());
+
+    if (m_checkpoint) {
+        if (block.height == m_checkpoint->height) {
+            if (block.hash != m_checkpoint->block_hash ||
+                !Matches(m_checkpoint->stump, entry.state)) {
+                LogError("%s compatibility checkpoint mismatch at height %d", GetName(),
+                         block.height);
+                return false;
+            }
+            m_checkpoint_verified = true;
+        } else if (block.height > m_checkpoint->height && !m_checkpoint_verified) {
+            LogError("%s passed an unverified compatibility checkpoint at height %d",
+                     GetName(), m_checkpoint->height);
+            return false;
+        }
+    }
 
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
     ProofRecord proof_record{
@@ -359,9 +414,11 @@ bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
         return false;
     }
     if (block.height == 0) {
+        m_checkpoint_verified = !m_checkpoint;
         return m_forest->GetHeight() == -1 && m_forest->GetBlockHash().IsNull();
     }
     assert(block.prev_hash);
+    if (m_checkpoint && block.height <= m_checkpoint->height) m_checkpoint_verified = false;
     return m_forest->GetHeight() == block.height - 1 &&
         m_forest->GetBlockHash() == *block.prev_hash;
 }
@@ -377,6 +434,7 @@ interfaces::Chain::NotifyOptions UtreexoIndex::CustomOptions()
 
 std::optional<UtreexoState> UtreexoIndex::LookUpState(const CBlockIndex& block_index) const
 {
+    LOCK(m_mutex);
     BlockRecord entry;
     if (!index_util::LookUpOne(*m_db,
                               interfaces::BlockRef{block_index.GetBlockHash(), block_index.nHeight}, entry)) {
@@ -394,6 +452,18 @@ std::optional<UtreexoState> UtreexoIndex::GetCurrentState() const
     };
 }
 
+bool UtreexoIndex::IsCheckpointVerified() const
+{
+    LOCK(m_mutex);
+    return m_checkpoint_verified;
+}
+
+bool UtreexoIndex::CanServeProofs() const
+{
+    LOCK(m_mutex);
+    return IsBridge() && m_checkpoint_verified;
+}
+
 std::optional<uint256> UtreexoIndex::GetCurrentBlockHash() const
 {
     LOCK(m_mutex);
@@ -404,7 +474,8 @@ std::optional<uint256> UtreexoIndex::GetCurrentBlockHash() const
 std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
     const CBlockIndex& block_index) const
 {
-    if (!IsBridge()) return std::nullopt;
+    LOCK(m_mutex);
+    if (!IsBridge() || !m_checkpoint_verified) return std::nullopt;
 
     ProofRecord proof_record;
     if (!m_db->Read(ProofKey(block_index.GetBlockHash()), proof_record)) return std::nullopt;
@@ -450,7 +521,9 @@ std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
 util::Expected<UtreexoTxProof, std::string> UtreexoIndex::ProveTransaction(
     const CTransaction& tx) const
 {
-    if (!IsBridge()) return util::Unexpected{std::string{"Utreexo bridge mode is not enabled"}};
+    if (!CanServeProofs()) {
+        return util::Unexpected{std::string{"Utreexo bridge checkpoint is not verified"}};
+    }
     if (tx.IsCoinBase()) return util::Unexpected{std::string{"coinbase transactions have no input proof"}};
 
     for (int attempt{0}; attempt < 3; ++attempt) {
@@ -498,7 +571,7 @@ util::Expected<UtreexoTxProof, std::string> UtreexoIndex::ProveTransaction(
         }
 
         LOCK(m_mutex);
-        if (m_forest->GetBlockHash() != tip_hash) continue;
+        if (!m_checkpoint_verified || m_forest->GetBlockHash() != tip_hash) continue;
         const auto proof{m_forest->Prove(confirmed_hashes)};
         if (!proof) {
             return util::Unexpected{std::string{"cannot prove transaction inputs: "} +

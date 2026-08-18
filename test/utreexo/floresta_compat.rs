@@ -9,8 +9,8 @@ use std::str::FromStr;
 use bitcoin::consensus::{self, Encodable};
 use bitcoin::hashes::Hash as _;
 use bitcoin::hashes::sha256;
-use bitcoin::{Amount, Block, BlockHash, OutPoint, ScriptBuf, TxOut, Txid};
-use floresta_chain::LeafData;
+use bitcoin::{Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
+use floresta_chain::{ChainParams, LeafData};
 use floresta_chain::pruned_utreexo::consensus::Consensus;
 use rustreexo::mem_forest::MemForest;
 use rustreexo::node_hash::{AccumulatorHash, BitcoinNodeHash};
@@ -82,6 +82,22 @@ struct StumpVectors {
     insertion_tests: Vec<InsertionVector>,
     proof_tests: Vec<ProofVector>,
     deletion_tests: Vec<DeletionVector>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointVector {
+    network: String,
+    height: u32,
+    block_hash: String,
+    num_leaves: u64,
+    roots: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointVectors {
+    profile: String,
+    floresta_commit: String,
+    checkpoints: Vec<CheckpointVector>,
 }
 
 #[derive(Debug, Serialize)]
@@ -340,6 +356,39 @@ fn check_stump_vectors(path: &str) -> Result<usize, String> {
     Ok(insertion_count + proof_count + deletion_count)
 }
 
+fn check_checkpoint_vectors(path: &str) -> Result<usize, String> {
+    let fixture = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let mut containers: Vec<CheckpointVectors> =
+        serde_json::from_str(&fixture).map_err(|error| error.to_string())?;
+    if containers.len() != 1 {
+        return Err("checkpoint fixture must contain exactly one vector set".to_owned());
+    }
+    let vectors = containers.remove(0);
+    if vectors.profile != "floresta-4056f7ec"
+        || vectors.floresta_commit != "4056f7ec9d1f3788be26c46996155ec2101e7774"
+    {
+        return Err("checkpoint fixture has an unexpected compatibility profile".to_owned());
+    }
+
+    let count = vectors.checkpoints.len();
+    for test in vectors.checkpoints {
+        let network = match test.network.as_str() {
+            "bitcoin" => Network::Bitcoin,
+            "signet" => Network::Signet,
+            _ => return Err(format!("unsupported checkpoint network: {}", test.network)),
+        };
+        let checkpoint = ChainParams::get_assume_utreexo(network);
+        if checkpoint.height != test.height
+            || checkpoint.block_hash.to_string() != test.block_hash
+            || checkpoint.leaves != test.num_leaves
+            || hash_strings(&checkpoint.roots) != test.roots
+        {
+            return Err(format!("{} checkpoint differs from Floresta", test.network));
+        }
+    }
+    Ok(count)
+}
+
 fn generated_hash(sequence: u64) -> BitcoinNodeHash {
     BitcoinNodeHash::from(sha256::Hash::hash(&sequence.to_le_bytes()).to_byte_array())
 }
@@ -531,9 +580,9 @@ fn main() -> Result<(), String> {
         println!("Floresta compatibility: {proof_count} Core bridge proof passed");
         return Ok(());
     }
-    if arguments.len() != 4 {
+    if arguments.len() != 5 {
         return Err(
-            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <differential-output.json>\n       floresta_compat --bridge-proof <core-rpc-fixture.json>"
+            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <utreexo_checkpoints.json> <differential-output.json>\n       floresta_compat --bridge-proof <core-rpc-fixture.json>"
                 .to_owned(),
         );
     }
@@ -561,10 +610,11 @@ fn main() -> Result<(), String> {
     }
 
     let stump_count = check_stump_vectors(&arguments[2])?;
-    let differential_count = generate_differential_vectors(&arguments[3])?;
+    let checkpoint_count = check_checkpoint_vectors(&arguments[3])?;
+    let differential_count = generate_differential_vectors(&arguments[4])?;
 
     println!(
-        "Floresta compatibility: {vector_count} leaf, {parent_count} parent, {stump_count} Stump, and {differential_count} generated transition vectors passed"
+        "Floresta compatibility: {vector_count} leaf, {parent_count} parent, {stump_count} Stump, {checkpoint_count} checkpoint, and {differential_count} generated transition vectors passed"
     );
     Ok(())
 }

@@ -1964,8 +1964,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
     if (utreexo_mode == "roots" || utreexo_mode == "bridge") {
         g_utreexo_index = std::make_unique<UtreexoIndex>(
-            interfaces::MakeChain(node), /*cache_size=*/0, false, do_reindex,
-            utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS);
+            interfaces::MakeChain(node), /*cache_size=*/0, chainman.GetParams().GetChainType(),
+            false, do_reindex,
+            utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS,
+            chainman.GetParams().GetConsensus().signet_challenge);
         node.indexes.emplace_back(g_utreexo_index.get());
     }
 
