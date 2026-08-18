@@ -212,8 +212,9 @@ These diagnostics do not enable additional debug categories and are available in
 mode.
 
 The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
-restart once with `-reindex-utreexo` to wipe only this index and rebuild it from Core's retained
-blocks. Do not use that option when the required historical block or undo files have been pruned.
+restart once with `-reindex-utreexo` to wipe the Utreexo index, Forest, and any archive proof files,
+then rebuild them from Core's retained blocks. Unrelated files in the proof directory are preserved.
+Do not use that option when the required historical block or undo files have been pruned.
 
 ## Bridge, archive, and Floresta compatibility
 
