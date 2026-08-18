@@ -124,7 +124,12 @@ def main() -> None:
     parser.add_argument(
         "--functional-config",
         type=Path,
-        help="run the bridge RPC functional test and consume its live proof with Floresta",
+        help="run the bridge functional tests and consume live proofs with Floresta",
+    )
+    parser.add_argument(
+        "--utreexod-checker",
+        type=Path,
+        help="optional pinned utreexod production decoder used by the P2P functional test",
     )
     args = parser.parse_args()
 
@@ -166,6 +171,11 @@ def main() -> None:
             ]
         )
         environment = os.environ.copy()
+        if args.utreexod_checker:
+            utreexod_checker = args.utreexod_checker.resolve()
+            if not utreexod_checker.is_file():
+                raise SystemExit(f"utreexod checker binary not found at {utreexod_checker}")
+            environment["UTREEXOD_WIRE_CHECKER"] = str(utreexod_checker)
         environment["CARGO_TARGET_DIR"] = str(target_dir)
         environment.setdefault("CARGO_INCREMENTAL", "0")
         environment.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")

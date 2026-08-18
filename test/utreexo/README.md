@@ -18,11 +18,15 @@ production `LeafData` code and its pinned rustreexo 0.6.0 dependency. It checks:
   post-block Stump;
 - Floresta's production decoder consuming the exact bytes of a live Core `uproof`; and
 - the pinned, unmodified `florestad` syncing on regtest with Core as its only peer, followed by
-  validation of an additional newly mined spending transaction and its block proof.
+  validation of an additional newly mined spending transaction and its block proof; and
+- pinned utreexod production code decoding Core's live `utreexotx`, independently deriving every
+  required sibling position from the advertised targets, and comparing all requested hashes and
+  compact leaves.
 
 The pinned daemon has no proof-carrying transaction decoder or proof-aware mempool path. These
 tests therefore establish transaction-input compatibility during block validation, not pre-block
-mempool admission.
+mempool admission. The utreexod oracle covers the proof-carrying mempool wire path that Floresta
+does not yet implement.
 
 Build Core's test binary before running the cross-client test:
 
@@ -56,6 +60,29 @@ Cargo dependencies and build artifacts require Rust 1.85 or later and are cached
 The test rejects a dirty or different Floresta revision by default. Pass `--allow-unpinned`
 to check a prospective Floresta change against Core's fixtures.
 
-The Core fuzz target `utreexo_stump` covers bounded decoding, serialization round trips,
-arbitrary proof rejection, and update invariants. The `utreexo_leaf` target independently checks
-leaf serialization/hashing and exclusion behavior.
+The optional production utreexod decoder is built from the pinned utreexod checkout as its Go
+module root. Go 1.25 or the official `golang:1.25-bookworm` image is required:
+
+```sh
+docker run --rm \
+  -v /path/to/pinned/utreexod:/utreexod:ro \
+  -v "$PWD/test/utreexo:/core-tests:ro" \
+  -v "$PWD/build-utreexo:/out" \
+  -w /utreexod golang:1.25-bookworm \
+  go build -o /out/utreexod-wire-compat /core-tests/utreexod_wire_compat.go
+
+UTREEXOD_WIRE_CHECKER="$PWD/build-utreexo/utreexod-wire-compat" \
+  test/functional/feature_utreexo_p2p.py \
+  --configfile=build-utreexo/test/config.ini
+```
+
+The checkout must be at utreexod commit
+`079df652d5af63fb7831fa6a0376d252a0f084a4`, whose module pins accumulator version 0.18.0.
+Pass the resulting binary to the combined cross-client harness with
+`--utreexod-checker=build-utreexo/utreexod-wire-compat` and
+`--functional-config=build-utreexo/test/config.ini` to run both production decoders in one pass.
+
+The Core fuzz targets `utreexo_stump` and `utreexo_wire` cover bounded decoding, serialization
+round trips, arbitrary proof rejection, position inventory, proof-carrying transaction decoding,
+and update invariants. The `utreexo_leaf` target independently checks leaf
+serialization/hashing and exclusion behavior.
