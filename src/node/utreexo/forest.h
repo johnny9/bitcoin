@@ -30,6 +30,7 @@ enum class ForestError {
     DUPLICATE_LEAF,
     MISSING_NODE,
     LEAF_COUNT_OVERFLOW,
+    RECORDING,
 };
 
 std::string_view ForestErrorString(ForestError error);

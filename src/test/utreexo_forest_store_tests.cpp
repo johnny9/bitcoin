@@ -376,6 +376,139 @@ BOOST_FIXTURE_TEST_CASE(bounded_cache_randomized_differential, BasicTestingSetup
     BOOST_CHECK_GT(stats.db_memory_bytes, 0U);
 }
 
+BOOST_FIXTURE_TEST_CASE(record_mode_restart_hash_all_and_rewind, BasicTestingSetup)
+{
+    const fs::path normal_path{m_path_root / "normal_forest_store"};
+    const fs::path record_path{m_path_root / "record_forest_store"};
+    node::utreexo::ForestStore normal{
+        normal_path, 1_MiB, /*memory=*/false, /*wipe=*/true};
+    auto recorded{std::make_unique<node::utreexo::ForestStore>(
+        record_path, 1_MiB, /*memory=*/false, /*wipe=*/true)};
+    BOOST_REQUIRE(normal.Load().has_value());
+    BOOST_REQUIRE(recorded->Load().has_value());
+    BOOST_REQUIRE(recorded->StartRecording().has_value());
+    BOOST_CHECK(recorded->IsRecording());
+    BOOST_CHECK(!normal.Record(BlockHash(1), 0, {}, {}).has_value());
+
+    std::vector<kernel::utreexo::Hash> live;
+    uint64_t next_leaf{1};
+    constexpr int CHECKPOINT_HEIGHT{119};
+    for (int height{0}; height <= CHECKPOINT_HEIGHT; ++height) {
+        std::vector<kernel::utreexo::Hash> deletions;
+        if (live.size() > 12) {
+            std::set<size_t> indexes{
+                static_cast<size_t>(height * 11 + 1) % live.size(),
+                static_cast<size_t>(height * 17 + 5) % live.size(),
+                live.size() - 1,
+            };
+            for (const size_t index : indexes) deletions.push_back(live[index]);
+        }
+        std::vector<kernel::utreexo::Hash> additions;
+        for (int i{0}; i < 2 + height % 7; ++i) additions.push_back(LeafHash64(next_leaf++));
+
+        const uint256 block_hash{BlockHash(static_cast<uint64_t>(height + 1))};
+        const auto normal_applied{normal.Apply(block_hash, height, deletions, additions)};
+        if (!normal_applied) BOOST_FAIL(normal_applied.error());
+        const auto record_applied{recorded->Record(block_hash, height, deletions, additions)};
+        if (!record_applied) BOOST_FAIL(record_applied.error());
+        BOOST_CHECK_EQUAL(recorded->GetNumLeaves(), normal.GetStump().num_leaves);
+        BOOST_CHECK(recorded->IsRecording());
+
+        for (const auto& hash : deletions) {
+            const auto found{std::ranges::find(live, hash)};
+            BOOST_REQUIRE(found != live.end());
+            live.erase(found);
+        }
+        live.insert(live.end(), additions.begin(), additions.end());
+
+        if (height % 23 == 22) {
+            recorded.reset();
+            recorded = std::make_unique<node::utreexo::ForestStore>(record_path, 1_MiB);
+            const auto loaded{recorded->Load()};
+            if (!loaded) BOOST_FAIL(loaded.error());
+            BOOST_CHECK(recorded->IsRecording());
+            BOOST_CHECK_EQUAL(recorded->GetHeight(), height);
+            BOOST_CHECK_EQUAL(recorded->GetNumLeaves(), normal.GetStump().num_leaves);
+        }
+    }
+
+    BOOST_REQUIRE(!live.empty());
+    const std::array<kernel::utreexo::Hash, 1> requested{live.front()};
+    const auto unavailable{recorded->Prove(requested)};
+    BOOST_REQUIRE(!unavailable.has_value());
+    BOOST_CHECK_EQUAL(static_cast<int>(unavailable.error()),
+                      static_cast<int>(node::utreexo::ForestError::RECORDING));
+
+    const auto finished{recorded->FinishRecording()};
+    if (!finished) BOOST_FAIL(finished.error());
+    BOOST_CHECK(!recorded->IsRecording());
+    BOOST_CHECK(recorded->GetStump() == normal.GetStump());
+    const auto proof{recorded->Prove(requested)};
+    BOOST_REQUIRE(proof.has_value());
+    BOOST_REQUIRE(recorded->GetStump().Verify(requested, *proof).has_value());
+    BOOST_CHECK(!recorded->StartRecording().has_value());
+
+    // A normal block after HashAll proves the Forest fully transitioned out
+    // of record mode. Rewinding it stays normal; rewinding the checkpoint
+    // restores the persisted record-mode boundary and can be hashed again.
+    const std::vector<kernel::utreexo::Hash> additions{LeafHash64(next_leaf++)};
+    const uint256 continuation_hash{BlockHash(CHECKPOINT_HEIGHT + 2)};
+    BOOST_REQUIRE(normal.Apply(
+        continuation_hash, CHECKPOINT_HEIGHT + 1, {}, additions).has_value());
+    BOOST_REQUIRE(recorded->Apply(
+        continuation_hash, CHECKPOINT_HEIGHT + 1, {}, additions).has_value());
+    BOOST_CHECK(recorded->GetStump() == normal.GetStump());
+    BOOST_REQUIRE(normal.Rewind(continuation_hash).has_value());
+    BOOST_REQUIRE(recorded->Rewind(continuation_hash).has_value());
+    BOOST_CHECK(!recorded->IsRecording());
+
+    const uint256 checkpoint_hash{BlockHash(CHECKPOINT_HEIGHT + 1)};
+    BOOST_REQUIRE(normal.Rewind(checkpoint_hash).has_value());
+    BOOST_REQUIRE(recorded->Rewind(checkpoint_hash).has_value());
+    BOOST_CHECK(recorded->IsRecording());
+    BOOST_CHECK_EQUAL(recorded->GetHeight(), CHECKPOINT_HEIGHT - 1);
+    BOOST_REQUIRE(recorded->FinishRecording().has_value());
+    BOOST_CHECK(recorded->GetStump() == normal.GetStump());
+
+    recorded.reset();
+    node::utreexo::ForestStore reopened{record_path, 1_MiB};
+    BOOST_REQUIRE(reopened.Load().has_value());
+    BOOST_CHECK(!reopened.IsRecording());
+    BOOST_CHECK(reopened.GetStump() == normal.GetStump());
+}
+
+BOOST_FIXTURE_TEST_CASE(record_mode_avoids_repeated_ancestor_writes, BasicTestingSetup)
+{
+    node::utreexo::ForestStore normal{
+        m_path_root / "normal_write_store", 1_MiB, /*memory=*/false, /*wipe=*/true};
+    node::utreexo::ForestStore recorded{
+        m_path_root / "record_write_store", 1_MiB, /*memory=*/false, /*wipe=*/true};
+    BOOST_REQUIRE(normal.Load().has_value());
+    BOOST_REQUIRE(recorded.Load().has_value());
+    BOOST_REQUIRE(recorded.StartRecording().has_value());
+
+    std::vector<kernel::utreexo::Hash> leaves;
+    leaves.reserve(2'048);
+    for (uint64_t i{1}; i <= 2'048; ++i) leaves.push_back(LeafHash64(i));
+    BOOST_REQUIRE(normal.Apply(BlockHash(1), 0, {}, leaves).has_value());
+    BOOST_REQUIRE(recorded.Record(BlockHash(1), 0, {}, leaves).has_value());
+
+    std::vector<kernel::utreexo::Hash> deletions;
+    for (size_t i{3}; i < leaves.size() && deletions.size() < 128; i += 13) {
+        deletions.push_back(leaves[i]);
+    }
+    const uint64_t normal_before{normal.GetStats().node_writes};
+    const uint64_t record_before{recorded.GetStats().node_writes};
+    BOOST_REQUIRE(normal.Apply(BlockHash(2), 1, deletions, {}).has_value());
+    BOOST_REQUIRE(recorded.Record(BlockHash(2), 1, deletions, {}).has_value());
+    const uint64_t normal_writes{normal.GetStats().node_writes - normal_before};
+    const uint64_t record_writes{recorded.GetStats().node_writes - record_before};
+    BOOST_CHECK_LT(record_writes, normal_writes);
+
+    BOOST_REQUIRE(recorded.FinishRecording().has_value());
+    BOOST_CHECK(recorded.GetStump() == normal.GetStump());
+}
+
 BOOST_FIXTURE_TEST_CASE(corruption_fails_closed, BasicTestingSetup)
 {
     const fs::path root_path{m_path_root / "corrupt_root_store"};

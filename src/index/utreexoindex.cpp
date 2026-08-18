@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +155,25 @@ bool Matches(const kernel::utreexo::Stump& stump, const StumpRecord& record)
 kernel::utreexo::Stump ToStump(const StumpRecord& record)
 {
     return kernel::utreexo::Stump{.num_leaves = record.num_leaves, .roots = record.roots};
+}
+
+StumpRecord ForestRecord(const node::utreexo::ForestStore& forest)
+{
+    if (forest.IsRecording()) {
+        return StumpRecord{.num_leaves = forest.GetNumLeaves(), .roots = {}};
+    }
+    return ToRecord(forest.GetStump());
+}
+
+bool MatchesForest(const node::utreexo::ForestStore& forest, const StumpRecord& record)
+{
+    const StumpRecord current{ForestRecord(forest)};
+    return current.num_leaves == record.num_leaves && current.roots == record.roots;
+}
+
+bool IsComplete(const StumpRecord& record)
+{
+    return record.roots.size() == static_cast<size_t>(std::popcount(record.num_leaves));
 }
 
 LeafRecord ToRecord(const kernel::utreexo::LeafData& leaf)
@@ -298,13 +318,30 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
                      GetName(), height, hash.ToString());
             return false;
         }
-        const auto applied{m_forest->Apply(hash, height, delta.deletions, delta.additions)};
-        if (!applied) {
-            LogError("Cannot replay %s block delta at height %d: %s", GetName(), height,
-                     applied.error());
-            return false;
+        if (m_forest->IsRecording()) {
+            const auto recorded{m_forest->Record(hash, height, delta.deletions, delta.additions)};
+            if (!recorded) {
+                LogError("Cannot replay recorded %s block delta at height %d: %s", GetName(),
+                         height, recorded.error());
+                return false;
+            }
+            if (m_checkpoint && height == m_checkpoint->height) {
+                const auto finished{m_forest->FinishRecording()};
+                if (!finished) {
+                    LogError("Cannot finish %s Forest record mode at height %d: %s", GetName(),
+                             height, finished.error());
+                    return false;
+                }
+            }
+        } else {
+            const auto applied{m_forest->Apply(hash, height, delta.deletions, delta.additions)};
+            if (!applied) {
+                LogError("Cannot replay %s block delta at height %d: %s", GetName(), height,
+                         applied.error());
+                return false;
+            }
         }
-        if (!Matches(m_forest->GetStump(), entry.state)) {
+        if (!MatchesForest(*m_forest, entry.state)) {
             LogError("Root mismatch while replaying %s at height %d", GetName(), height);
             return false;
         }
@@ -417,6 +454,10 @@ void UtreexoIndex::MaybeLogPerformance(int height)
     const uint64_t leaf_writes{CounterDelta(forest.leaf_writes, m_last_forest_stats.leaf_writes)};
     const uint64_t apply_calls{CounterDelta(forest.apply_calls, m_last_forest_stats.apply_calls)};
     const uint64_t apply_us{CounterDelta(forest.apply_total_us, m_last_forest_stats.apply_total_us)};
+    const uint64_t record_calls{CounterDelta(forest.record_calls, m_last_forest_stats.record_calls)};
+    const uint64_t record_us{CounterDelta(forest.record_total_us, m_last_forest_stats.record_total_us)};
+    const uint64_t update_calls{apply_calls + record_calls};
+    const uint64_t update_us{apply_us + record_us};
     const uint64_t db_writes{CounterDelta(forest.write_batches, m_last_forest_stats.write_batches)};
     const uint64_t db_write_us{CounterDelta(
         forest.db_write_total_us, m_last_forest_stats.db_write_total_us)};
@@ -437,7 +478,7 @@ void UtreexoIndex::MaybeLogPerformance(int height)
             m_last_additions_per_second, m_last_deletions_per_second,
             static_cast<double>(m_window_block_us) / m_window_blocks / 1'000,
             static_cast<double>(m_window_delta_us) / m_window_blocks / 1'000,
-            apply_calls == 0 ? 0 : static_cast<double>(apply_us) / apply_calls / 1'000,
+            update_calls == 0 ? 0 : static_cast<double>(update_us) / update_calls / 1'000,
             db_writes == 0 ? 0 : static_cast<double>(db_write_us) / db_writes / 1'000,
             static_cast<double>(m_window_index_write_us) / m_window_blocks / 1'000,
             static_cast<double>(forest.proof_p95_us) / 1'000,
@@ -493,13 +534,28 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         LogError("Cannot load %s Forest: %s", GetName(), loaded.error());
         return false;
     }
+    if (m_forest->IsRecording() && m_mode != UtreexoMode::BRIDGE) {
+        LogError("%s Forest is in bridge record mode; use -utreexo=bridge or rebuild with "
+                 "-reindex-utreexo", GetName());
+        return false;
+    }
+    if (!block && m_mode == UtreexoMode::BRIDGE && m_checkpoint &&
+        m_forest->GetHeight() == -1 && m_forest->GetNumLeaves() == 0 &&
+        !m_forest->IsRecording()) {
+        if (const auto started{m_forest->StartRecording()}; !started) {
+            LogError("Cannot start %s Forest record mode: %s", GetName(), started.error());
+            return false;
+        }
+        LogInfo("Utreexo bridge bootstrap is recording topology until checkpoint height %d\n",
+                m_checkpoint->height);
+    }
     if (!ReconcileForest(block)) return false;
 
     if (block) {
         CurrentRecord current;
         if (!m_db->Read(DB_CURRENT, current) || current.block_hash != block->hash ||
             current.height != block->height ||
-            !Matches(m_forest->GetStump(), current.state)) {
+            !MatchesForest(*m_forest, current.state)) {
             LogError("Cannot read committed %s state; index may be corrupted", GetName());
             return false;
         }
@@ -529,12 +585,19 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     assert(block.data);
     assert(block.undo_data);
 
+    if (m_checkpoint && block.height == m_checkpoint->height &&
+        block.hash != m_checkpoint->block_hash) {
+        LogError("%s compatibility checkpoint block mismatch at height %d", GetName(),
+                 block.height);
+        return false;
+    }
+
     if (block.height > 0) {
         if (!block.prev_hash || m_forest->GetBlockHash() != *block.prev_hash) {
             LogError("Previous block for %s is unexpected at height %d", GetName(), block.height);
             return false;
         }
-    } else if (!m_forest->GetBlockHash().IsNull() || m_forest->GetStump().num_leaves != 0) {
+    } else if (!m_forest->GetBlockHash().IsNull() || m_forest->GetNumLeaves() != 0) {
         LogError("Cannot append genesis to non-empty %s", GetName());
         return false;
     }
@@ -576,14 +639,39 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         .deletions = HashLeaves(delta->deletions),
         .additions = HashLeaves(delta->additions),
     };
-    const auto applied{m_forest->Apply(
-        block.hash, block.height, delta_record.deletions, delta_record.additions)};
-    if (!applied) {
-        LogError("Cannot update %s Forest at height %d: %s", GetName(), block.height,
-                 applied.error());
-        return false;
+    std::optional<kernel::utreexo::Proof> applied;
+    if (m_forest->IsRecording()) {
+        const auto recorded{m_forest->Record(
+            block.hash, block.height, delta_record.deletions, delta_record.additions)};
+        if (!recorded) {
+            LogError("Cannot record %s Forest at height %d: %s", GetName(), block.height,
+                     recorded.error());
+            return false;
+        }
+        if (!m_checkpoint || block.height > m_checkpoint->height) {
+            LogError("%s Forest remained in record mode past its compatibility checkpoint",
+                     GetName());
+            return false;
+        }
+        if (block.height == m_checkpoint->height) {
+            const auto finished{m_forest->FinishRecording()};
+            if (!finished) {
+                LogError("Cannot finish %s Forest record mode at height %d: %s", GetName(),
+                         block.height, finished.error());
+                return false;
+            }
+        }
+    } else {
+        auto proof{m_forest->Apply(
+            block.hash, block.height, delta_record.deletions, delta_record.additions)};
+        if (!proof) {
+            LogError("Cannot update %s Forest at height %d: %s", GetName(), block.height,
+                     proof.error());
+            return false;
+        }
+        applied = std::move(*proof);
     }
-    const BlockRecord entry{.state = ToRecord(m_forest->GetStump())};
+    const BlockRecord entry{.state = ForestRecord(*m_forest)};
 
     if (m_checkpoint) {
         if (block.height == m_checkpoint->height) {
@@ -601,19 +689,23 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         }
     }
 
-    ProofRecord proof_record{
-        .height = block.height,
-        .targets = applied->targets,
-        .hashes = applied->hashes,
-        .leaves = {},
-    };
-    proof_record.leaves.reserve(delta->deletions.size());
-    for (const auto& leaf : delta->deletions) proof_record.leaves.push_back(ToRecord(leaf));
+    std::optional<ProofRecord> proof_record;
+    if (applied) {
+        proof_record.emplace(ProofRecord{
+            .height = block.height,
+            .targets = std::move(applied->targets),
+            .hashes = std::move(applied->hashes),
+            .leaves = {},
+        });
+        proof_record->leaves.reserve(delta->deletions.size());
+        for (const auto& leaf : delta->deletions) proof_record->leaves.push_back(ToRecord(leaf));
+    }
 
     std::optional<node::utreexo::ProofDiskPosition> archive_position;
     if (IsArchive()) {
+        assert(proof_record);
         DataStream encoded;
-        encoded << proof_record;
+        encoded << *proof_record;
         std::vector<unsigned char> payload(encoded.size());
         if (!payload.empty()) std::memcpy(payload.data(), encoded.data(), encoded.size());
         const auto written{m_proof_store->Write(payload)};
@@ -628,7 +720,9 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     const auto index_write_start{SteadyClock::now()};
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
     m_db->Write(DeltaKey(block.hash), delta_record);
-    if (m_mode == UtreexoMode::BRIDGE) m_db->Write(ProofKey(block.hash), proof_record);
+    if (m_mode == UtreexoMode::BRIDGE && proof_record) {
+        m_db->Write(ProofKey(block.hash), *proof_record);
+    }
     if (archive_position) {
         m_db->Write(ArchiveProofKey(block.hash), ArchivePositionRecord{
             .height = block.height,
@@ -672,7 +766,7 @@ bool UtreexoIndex::CustomCommit(CDBBatch& batch)
     batch.Write(DB_CURRENT, CurrentRecord{
         .block_hash = m_forest->GetBlockHash(),
         .height = m_forest->GetHeight(),
-        .state = ToRecord(m_forest->GetStump()),
+        .state = ForestRecord(*m_forest),
     });
     return PruneRecoveryRecords(batch, m_forest->GetBlockHash(), m_forest->GetHeight());
 }
@@ -734,12 +828,14 @@ std::optional<UtreexoState> UtreexoIndex::LookUpState(const CBlockIndex& block_i
                               interfaces::BlockRef{block_index.GetBlockHash(), block_index.nHeight}, entry)) {
         return std::nullopt;
     }
+    if (!IsComplete(entry.state)) return std::nullopt;
     return ToState(entry.state);
 }
 
 std::optional<UtreexoState> UtreexoIndex::GetCurrentState() const
 {
     LOCK(m_mutex);
+    if (m_forest->IsRecording()) return std::nullopt;
     return UtreexoState{
         .num_leaves = m_forest->GetStump().num_leaves,
         .roots = m_forest->GetStump().roots,
@@ -750,6 +846,7 @@ UtreexoStorageInfo UtreexoIndex::GetStorageInfo() const
 {
     LOCK(m_mutex);
     return UtreexoStorageInfo{
+        .recording = m_forest->IsRecording(),
         .nodes = m_forest->NodeCount(),
         .live_leaves = m_forest->LeafCount(),
         .cached_nodes = m_forest->CachedNodeCount(),
@@ -839,6 +936,7 @@ bool UtreexoIndex::CanServeProofs() const
     const IndexSummary summary{GetSummary()};
     LOCK(m_mutex);
     return IsBridge() && summary.synced && m_checkpoint_verified &&
+        !m_forest->IsRecording() &&
         summary.best_block_hash == m_forest->GetBlockHash();
 }
 

@@ -68,6 +68,7 @@ struct UtreexoTxProof {
 };
 
 struct UtreexoStorageInfo {
+    bool recording{false};
     uint64_t nodes{0};
     uint64_t live_leaves{0};
     size_t cached_nodes{0};

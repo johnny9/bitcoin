@@ -175,9 +175,20 @@ BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
     }
     BOOST_REQUIRE(index.GetCheckpoint());
     BOOST_CHECK_GT(index.GetCheckpoint()->height, tip->nHeight);
+    BOOST_CHECK(index.GetStorageInfo().recording);
+    BOOST_CHECK(!index.GetCurrentState());
+    BOOST_CHECK(!index.LookUpState(*tip));
     BOOST_CHECK(!index.IsCheckpointVerified());
     BOOST_CHECK(!index.CanServeProofs());
     BOOST_CHECK(!index.LookUpProof(*tip));
+
+    Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+    m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+    index.Stop();
+    BOOST_REQUIRE(index.Init());
+    BOOST_CHECK(index.GetStorageInfo().recording);
+    BOOST_CHECK(!index.GetCurrentState());
+    BOOST_CHECK(!index.CanServeProofs());
     index.Stop();
 }
 

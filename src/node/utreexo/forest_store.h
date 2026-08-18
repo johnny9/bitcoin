@@ -52,6 +52,13 @@ struct ForestStoreStats {
     uint64_t compaction_total_us{0};
     uint64_t compaction_read_bytes{0};
     uint64_t compaction_write_bytes{0};
+    uint64_t record_calls{0};
+    uint64_t record_total_us{0};
+    uint64_t record_max_us{0};
+    uint64_t hash_all_calls{0};
+    uint64_t hash_all_nodes{0};
+    uint64_t hash_all_total_us{0};
+    uint64_t hash_all_max_us{0};
 };
 
 /**
@@ -78,8 +85,10 @@ public:
     util::Expected<void, std::string> Load();
 
     const kernel::utreexo::Stump& GetStump() const;
+    uint64_t GetNumLeaves() const;
     const uint256& GetBlockHash() const;
     int GetHeight() const;
+    bool IsRecording() const;
     uint64_t NodeCount() const;
     uint64_t LeafCount() const;
     size_t UndoCount() const;
@@ -93,6 +102,19 @@ public:
     /** Resolve only canonical fixed-row leaf targets without reading proof siblings. */
     util::Expected<std::vector<uint64_t>, ForestError> GetLeafPositions(
         std::span<const kernel::utreexo::Hash> leaves) const;
+
+    /** Enter deferred-hashing mode. Only a new, empty Forest may enter it. */
+    util::Expected<void, std::string> StartRecording();
+
+    /** Atomically record one block's topology and leaf-position changes without proofs. */
+    util::Expected<void, std::string> Record(
+        const uint256& block_hash,
+        int height,
+        std::span<const kernel::utreexo::Hash> deletions,
+        std::span<const kernel::utreexo::Hash> additions);
+
+    /** Rehash every live interior node and durably switch to normal proof-producing mode. */
+    util::Expected<void, std::string> FinishRecording();
 
     /** Generate the deletion proof and atomically apply one block. */
     util::Expected<kernel::utreexo::Proof, std::string> Apply(

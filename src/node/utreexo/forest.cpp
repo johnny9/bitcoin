@@ -128,6 +128,7 @@ std::string_view ForestErrorString(ForestError error)
     case ForestError::DUPLICATE_LEAF: return "duplicate leaf";
     case ForestError::MISSING_NODE: return "missing forest node";
     case ForestError::LEAF_COUNT_OVERFLOW: return "leaf count overflow";
+    case ForestError::RECORDING: return "forest is recording topology without proofs";
     }
     return "unknown forest error";
 }
