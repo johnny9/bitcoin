@@ -4,6 +4,9 @@
 # file COPYING or https://opensource.org/license/mit-license.php.
 """Exercise root-only Utreexo index sync, restart, and reorg handling."""
 
+from pathlib import Path
+import shutil
+
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
@@ -47,6 +50,44 @@ class UtreexoIndexTest(BitcoinTestFramework):
         self.log.info("Verify the reorg state survives another restart")
         self.restart_node(0, ["-utreexo=roots"])
         self.wait_for_index()
+
+        self.log.info("Recover when the Forest is behind the durable BaseIndex marker")
+        index_path = node.chain_path / "indexes" / "utreexo"
+        snapshot_path = Path(self.options.tmpdir) / "utreexo-recovery-snapshots"
+        self.stop_node(0)
+        shutil.copytree(index_path / "db", snapshot_path / "base-db")
+        shutil.copytree(index_path / "forest", snapshot_path / "base-forest")
+        self.start_node(0, ["-utreexo=roots"])
+        self.generate(wallet, 2)
+        self.wait_for_index()
+        expected_state = node.getutreexoinfo()["state"]
+        self.stop_node(0)
+        shutil.copytree(index_path / "db", snapshot_path / "advanced-db")
+        shutil.copytree(index_path / "forest", snapshot_path / "advanced-forest")
+
+        shutil.rmtree(index_path / "db")
+        shutil.copytree(snapshot_path / "advanced-db", index_path / "db")
+        shutil.rmtree(index_path / "forest")
+        shutil.copytree(snapshot_path / "base-forest", index_path / "forest")
+        with node.assert_debug_log([
+            "utreexo Forest startup reconciliation: rewound=0 replayed=2",
+        ]):
+            self.start_node(0, ["-utreexo=roots"])
+            self.wait_for_index()
+        assert_equal(node.getutreexoinfo()["state"], expected_state)
+
+        self.log.info("Recover when the Forest is ahead of the durable BaseIndex marker")
+        self.stop_node(0)
+        shutil.rmtree(index_path / "db")
+        shutil.copytree(snapshot_path / "base-db", index_path / "db")
+        shutil.rmtree(index_path / "forest")
+        shutil.copytree(snapshot_path / "advanced-forest", index_path / "forest")
+        with node.assert_debug_log([
+            "utreexo Forest startup reconciliation: rewound=2 replayed=0",
+        ]):
+            self.start_node(0, ["-utreexo=roots"])
+            self.wait_for_index()
+        assert_equal(node.getutreexoinfo()["state"], expected_state)
 
         self.log.info("Reject an unknown Utreexo mode")
         self.stop_node(0)

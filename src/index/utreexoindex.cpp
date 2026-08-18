@@ -276,6 +276,8 @@ bool UtreexoIndex::ValidateCheckpoint(const std::optional<interfaces::BlockRef>&
 bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& block)
 {
     const int target_height{block ? block->height : -1};
+    int rewound_blocks{0};
+    int replayed_blocks{0};
 
     // Forest batches are durable before the BaseIndex locator is committed.
     // Rewind updates that are not on the committed branch.
@@ -300,6 +302,7 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
             LogError("Cannot rewind %s Forest during startup: %s", GetName(), rewound.error());
             return false;
         }
+        ++rewound_blocks;
     }
 
     // If the Forest marker is behind the BaseIndex locator, replay only the
@@ -351,11 +354,17 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
             LogError("Root mismatch while replaying %s at height %d", GetName(), height);
             return false;
         }
+        ++replayed_blocks;
     }
 
-    return m_forest->GetHeight() == target_height &&
+    const bool reconciled{m_forest->GetHeight() == target_height &&
         ((!block && m_forest->GetBlockHash().IsNull()) ||
-         (block && m_forest->GetBlockHash() == block->hash));
+         (block && m_forest->GetBlockHash() == block->hash))};
+    if (reconciled && (rewound_blocks != 0 || replayed_blocks != 0)) {
+        LogInfo("%s Forest startup reconciliation: rewound=%d replayed=%d target_height=%d\n",
+                GetName(), rewound_blocks, replayed_blocks, target_height);
+    }
+    return reconciled;
 }
 
 bool UtreexoIndex::PruneRecoveryRecords(
