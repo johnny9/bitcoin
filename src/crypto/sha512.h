@@ -26,4 +26,22 @@ public:
     uint64_t Size() const { return bytes; }
 };
 
+/** A hasher class for SHA-512/256 (which uses distinct initialization vectors, not truncated SHA-512). */
+class CSHA512_256
+{
+private:
+    uint64_t s[8];
+    unsigned char buf[128];
+    uint64_t bytes{0};
+
+public:
+    static constexpr size_t OUTPUT_SIZE = 32;
+
+    CSHA512_256();
+    CSHA512_256& Write(const unsigned char* data, size_t len);
+    void Finalize(unsigned char hash[OUTPUT_SIZE]);
+    CSHA512_256& Reset();
+    uint64_t Size() const { return bytes; }
+};
+
 #endif // BITCOIN_CRYPTO_SHA512_H

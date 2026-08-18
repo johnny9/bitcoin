@@ -1,0 +1,113 @@
+# Utreexo compatibility profile
+
+This document pins the compatibility rules used by the experimental Utreexo
+implementation. Utreexo support does not alter Bitcoin consensus and must not advertise
+stable P2P capabilities while the referenced BIPs remain drafts.
+
+The initial implementation is based on:
+
+- Utreexo BIPs 181 and 182 at `utreexo/biptreexo` commit
+  `917bdf3d344e69bfe387af5c0d761c93a91bbd95`.
+- Utreexod at commit `079df652d5af63fb7831fa6a0376d252a0f084a4`.
+- Floresta at commit `4056f7ec9d1f3788be26c46996155ec2101e7774`.
+- The Go accumulator library at commit
+  `9869ffeefc970ab0aa46a7408589112a8970ddea`.
+
+Any incompatible change in those drafts requires an explicit profile change and new
+cross-implementation vectors.
+
+## Leaf commitment
+
+`LeafData` is the full committed preimage. `CompactLeafData` will be a distinct wire
+type and must be reconstructed into `LeafData` before hashing.
+
+The serialized leaf preimage is:
+
+| Field | Encoding |
+| --- | --- |
+| Creating block hash | 32 bytes, Bitcoin internal/serialized byte order |
+| Creating transaction ID | 32 bytes, Bitcoin internal/serialized byte order |
+| Output index | unsigned 32-bit little endian |
+| Header code | unsigned 32-bit little endian |
+| Amount | unsigned 64-bit little endian, satoshis |
+| Script length | Bitcoin CompactSize |
+| Script pubkey | exact script bytes |
+
+The header code is `(height << 1) | is_coinbase`. Heights must fit in 31 bits.
+
+The leaf hash is
+`SHA-512/256(SHA-512("UtreexoV1") || SHA-512("UtreexoV1") || leaf_preimage)`.
+SHA-512/256 uses its standardized initialization vectors; it is not truncated SHA-512.
+Accumulator parent nodes are untagged `SHA-512/256(left || right)` hashes.
+
+Hash byte strings and accumulator hashes in fixtures are displayed in serialization order.
+Block hashes and transaction IDs supplied as user-facing hex are displayed in Bitcoin's
+customary reversed order and are reversed by their normal Core parsers before serialization.
+
+## Exclusions and ordering
+
+The following outputs are excluded:
+
+- scripts beginning with `OP_RETURN`;
+- scripts longer than 10,000 bytes;
+- outputs created and spent in the same block; and
+- the outputs created by the coinbase transactions at mainnet heights 91,722 and
+  91,812 that were later overwritten by the historical BIP30 duplicate transactions.
+
+Same-block spends are omitted from both additions and deletion proofs. Remaining deletions
+are applied as one batch before additions. Additions retain block transaction order and output
+order. The block-delta implementation must use Core's `IsBIP30Unspendable()` behavior rather
+than duplicating the historical block identifiers.
+
+## Interoperability fixtures
+
+Shared leaf fixtures live in `src/test/data/utreexo_leaf.json`. They contain the committed
+fields, exact serialized bytes or a size/digest commitment, and final tagged hash so Go, Rust,
+and C++ implementations can test the same preimages without relying on one another's serializer.
+
+The fixture set covers real mainnet and testnet outputs, zero and maximum fields, standard
+and arbitrary scripts, CompactSize boundaries, `OP_RETURN`, and scripts of exactly 10,000
+and 10,001 bytes. `test/utreexo/floresta_compat.py` runs these fixtures through the pinned
+Floresta `LeafData` and consensus script-exclusion implementations. See
+`test/utreexo/README.md` for the reproducible cross-client workflow.
+
+## Stump state and internal encoding
+
+An empty `UtreexoStump` is initialized with `num_leaves = 0` and no roots. Updates
+authenticate and clear all deletions first, then append additions in caller order. The leaf
+count is the number of leaves ever appended and therefore does not decrease when a leaf is
+deleted. Roots are stored from the highest populated row to the lowest populated row, matching
+rustreexo and the Go accumulator. An all-zero hash is the Core representation of an empty
+branch and is rejected as a real leaf hash.
+
+Proof verification accepts the canonical fixed 63-row positions produced by Floresta's
+`MemForest`, while retaining support for dynamic positions used by older published test vectors.
+Targets may arrive in input order rather than numeric order; verification pairs each target with
+its deletion hash before sorting internally and rejects duplicates after position normalization.
+
+The current Core-internal Stump encoding is:
+
+| Field | Encoding |
+| --- | --- |
+| Number of leaves | unsigned 64-bit little endian |
+| Number of roots | unsigned 64-bit little endian |
+| Roots | root count times 32 raw bytes |
+
+The proof encoding similarly uses an unsigned 64-bit target count, fixed-width targets, an
+unsigned 64-bit proof-hash count, and raw 32-byte hashes. Decoders enforce count bounds,
+preflight the remaining input before allocating, and reject trailing data. These are internal
+formats, not assigned P2P encodings.
+
+Floresta's pinned rustreexo 0.6.0 disk serializer prefixes each root with an enum tag, so its
+serialized Stump is deliberately not byte-compatible with Core's raw-root format or the pinned
+Go serializer. `utreexo_stump.json` records both encodings for the same state. Interoperability
+tests compare accumulator semantics, proof positions, roots, and both explicitly named disk
+encodings instead of treating one client's private storage bytes as a wire format.
+
+The root-only implementation does not yet initialize a disk-backed full Forest. It starts from
+the empty Stump and applies deterministic additions/deletions. The later index milestone will
+replay blocks and undo data from genesis (or record mode to an authenticated checkpoint), then
+persist its Forest behind a separate crash-consistent commit marker.
+
+P2P message IDs, service bits, proof compression, AssumeUtreexo checkpoints, and storage
+formats for the future full Forest are deliberately outside this initial profile.

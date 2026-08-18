@@ -135,6 +135,8 @@ add_executable(fuzz
   txgraph.cpp
   txorphan.cpp
   txrequest.cpp
+  utreexo_leaf.cpp
+  utreexo_stump.cpp
   utxo_snapshot.cpp
   utxo_total_supply.cpp
   validation_load_mempool.cpp
@@ -154,6 +156,7 @@ target_link_libraries(fuzz
   test_fuzz
   bitcoin_cli
   bitcoin_common
+  bitcoin_utreexo
   bitcoin_util
   minisketch
   leveldb

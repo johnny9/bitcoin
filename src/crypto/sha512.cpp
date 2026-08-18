@@ -43,6 +43,19 @@ void inline Initialize(uint64_t* s)
     s[7] = 0x5be0cd19137e2179ull;
 }
 
+/** Initialize SHA-512/256 state. */
+void inline Initialize256(uint64_t* s)
+{
+    s[0] = 0x22312194fc2bf72cull;
+    s[1] = 0x9f555fa3c84c64c2ull;
+    s[2] = 0x2393b86b6f53b151ull;
+    s[3] = 0x963877195940eabdull;
+    s[4] = 0x96283ee2a88effe3ull;
+    s[5] = 0xbe5e1e2553863992ull;
+    s[6] = 0x2b0199fc2c85b8aaull;
+    s[7] = 0x0eb72ddc81c52ca2ull;
+}
+
 /** Perform one SHA-512 transformation, processing a 128-byte chunk. */
 void Transform(uint64_t* s, const unsigned char* chunk)
 {
@@ -203,5 +216,58 @@ CSHA512& CSHA512::Reset()
 {
     bytes = 0;
     sha512::Initialize(s);
+    return *this;
+}
+
+////// SHA-512/256
+
+CSHA512_256::CSHA512_256()
+{
+    sha512::Initialize256(s);
+}
+
+CSHA512_256& CSHA512_256::Write(const unsigned char* data, size_t len)
+{
+    const unsigned char* end = data + len;
+    size_t bufsize = bytes % 128;
+    if (bufsize && bufsize + len >= 128) {
+        // Fill the buffer, and process it.
+        memcpy(buf + bufsize, data, 128 - bufsize);
+        bytes += 128 - bufsize;
+        data += 128 - bufsize;
+        sha512::Transform(s, buf);
+        bufsize = 0;
+    }
+    while (end - data >= 128) {
+        // Process full chunks directly from the source.
+        sha512::Transform(s, data);
+        data += 128;
+        bytes += 128;
+    }
+    if (end > data) {
+        // Fill the buffer with what remains.
+        memcpy(buf + bufsize, data, end - data);
+        bytes += end - data;
+    }
+    return *this;
+}
+
+void CSHA512_256::Finalize(unsigned char hash[OUTPUT_SIZE])
+{
+    static const unsigned char pad[128] = {0x80};
+    unsigned char sizedesc[16] = {0x00};
+    WriteBE64(sizedesc + 8, bytes << 3);
+    Write(pad, 1 + ((239 - (bytes % 128)) % 128));
+    Write(sizedesc, 16);
+    WriteBE64(hash, s[0]);
+    WriteBE64(hash + 8, s[1]);
+    WriteBE64(hash + 16, s[2]);
+    WriteBE64(hash + 24, s[3]);
+}
+
+CSHA512_256& CSHA512_256::Reset()
+{
+    bytes = 0;
+    sha512::Initialize256(s);
     return *this;
 }

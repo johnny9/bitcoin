@@ -35,6 +35,7 @@ FUZZ_TARGET(crypto)
     CSHA1 sha1;
     CSHA256 sha256;
     CSHA512 sha512;
+    CSHA512_256 sha512_256;
     SHA3_256 sha3;
     CSipHasher sip_hasher{fuzzed_data_provider.ConsumeIntegral<uint64_t>(), fuzzed_data_provider.ConsumeIntegral<uint64_t>()};
 
@@ -60,11 +61,13 @@ FUZZ_TARGET(crypto)
                 (void)sha256.Write(data.data(), data.size());
                 (void)sha3.Write(data);
                 (void)sha512.Write(data.data(), data.size());
+                (void)sha512_256.Write(data.data(), data.size());
                 (void)sip_hasher.Write(data);
 
                 (void)Hash(data);
                 (void)Hash160(data);
                 (void)sha512.Size();
+                (void)sha512_256.Size();
             },
             [&] {
                 (void)hash160.Reset();
@@ -74,6 +77,7 @@ FUZZ_TARGET(crypto)
                 (void)sha256.Reset();
                 (void)sha3.Reset();
                 (void)sha512.Reset();
+                (void)sha512_256.Reset();
             },
             [&] {
                 CallOneOf(
@@ -109,6 +113,10 @@ FUZZ_TARGET(crypto)
                     [&] {
                         data.resize(CSHA512::OUTPUT_SIZE);
                         sha512.Finalize(data.data());
+                    },
+                    [&] {
+                        data.resize(CSHA512_256::OUTPUT_SIZE);
+                        sha512_256.Finalize(data.data());
                     },
                     [&] {
                         data.resize(1);

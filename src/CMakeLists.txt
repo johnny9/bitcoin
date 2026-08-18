@@ -86,6 +86,18 @@ target_link_libraries(bitcoin_consensus
     secp256k1
 )
 
+add_library(bitcoin_utreexo STATIC EXCLUDE_FROM_ALL
+  kernel/utreexo/hash.cpp
+  kernel/utreexo/leaf.cpp
+  kernel/utreexo/proof.cpp
+  kernel/utreexo/stump.cpp
+)
+target_link_libraries(bitcoin_utreexo
+  PRIVATE
+    core_interface
+    bitcoin_crypto
+)
+
 if(WITH_ZMQ)
   add_subdirectory(zmq)
 endif()

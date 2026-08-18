@@ -125,6 +125,8 @@ add_executable(test_bitcoin
   txvalidation_tests.cpp
   txvalidationcache_tests.cpp
   uint256_tests.cpp
+  utreexo_leaf_tests.cpp
+  utreexo_stump_tests.cpp
   util_check_tests.cpp
   util_expected_tests.cpp
   util_string_tests.cpp
@@ -152,6 +154,8 @@ target_json_data_sources(test_bitcoin
   data/siphash.json
   data/tx_invalid.json
   data/tx_valid.json
+  data/utreexo_leaf.json
+  data/utreexo_stump.json
 )
 target_raw_data_sources(test_bitcoin NAMESPACE test::data
   data/asmap.raw
@@ -165,6 +169,7 @@ target_link_libraries(test_bitcoin
   bitcoin_cli
   bitcoin_node
   bitcoin_consensus
+  bitcoin_utreexo
   minisketch
   secp256k1
   Boost::headers

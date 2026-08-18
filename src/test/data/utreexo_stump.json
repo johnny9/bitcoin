@@ -1,0 +1,172 @@
+[
+{
+  "profile": "rustreexo-0.6.0",
+  "floresta_commit": "4056f7ec9d1f3788be26c46996155ec2101e7774",
+  "source": "rustreexo/test_values/test_cases.json",
+  "insertion_tests": [
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7],
+      "expected_roots": [
+        "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"
+      ],
+      "core_serialized": "08000000000000000100000000000000b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42",
+      "floresta_serialized": "0800000000000000010000000000000002b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"
+    },
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6],
+      "expected_roots": [
+        "df46b17be5f66f0750a4b3efa26d4679db170a72d41eb56c3e4ff75a58c65386",
+        "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+        "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6"
+      ]
+    },
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+      "expected_roots": [
+        "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42",
+        "9c053db406c1a077112189469a3aca0573d3481bef09fa3d2eda3304d7d44be8",
+        "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+        "4d7b3ef7300acf70c892d8327db8272f54434adbc61a4e130a563cb59a0d0f47"
+      ]
+    }
+  ],
+  "proof_tests": [
+    {
+      "num_leaves": 6,
+      "roots": [
+        "df46b17be5f66f0750a4b3efa26d4679db170a72d41eb56c3e4ff75a58c65386",
+        "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73"
+      ],
+      "targets": [],
+      "target_preimages": [],
+      "proof_hashes": [],
+      "expected": true
+    },
+    {
+      "num_leaves": 8,
+      "roots": [
+        "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"
+      ],
+      "targets": [0],
+      "target_preimages": [0],
+      "proof_hashes": [
+        "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+        "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7"
+      ],
+      "expected": true
+    },
+    {
+      "num_leaves": 8,
+      "roots": [
+        "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"
+      ],
+      "targets": [5, 3, 1],
+      "target_preimages": [5, 3, 1],
+      "proof_hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+        "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+        "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91"
+      ],
+      "expected": true
+    },
+    {
+      "num_leaves": 8,
+      "roots": [
+        "859dad99dda0f8d0adb71f87a8b509fdfa9a0c1ab048399ca7b0da9fd6b258f8"
+      ],
+      "targets": [0, 9, 11],
+      "target_preimages": [0, 3, 7],
+      "proof_hashes": [
+        "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+        "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73"
+      ],
+      "expected": true
+    },
+    {
+      "num_leaves": 8,
+      "roots": [
+        "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"
+      ],
+      "targets": [0],
+      "target_preimages": [0],
+      "proof_hashes": [
+        "7cf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+        "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7"
+      ],
+      "expected": false
+    },
+    {
+      "num_leaves": 20,
+      "roots": [
+        "e121f8ffd6ca510cb55fe2d6373de3d018f7d2e9fbecb3a6d8342e1f9f6e6c7a",
+        "3cb920c113e8ce3ace35fc835e6ff83a6566c4c127ea67eebc0f5d25d2295ea2"
+      ],
+      "targets": [0, 5],
+      "target_preimages": [0, 5],
+      "proof_hashes": [
+        "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+        "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+        "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+        "29a408b4bec8f8d5f3a45a0d733d096524269029a690d7d98b5ce627fef5ef36"
+      ],
+      "expected": true
+    }
+  ],
+  "deletion_tests": [
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7],
+      "target_values": [1, 7],
+      "proof_hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+        "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73"
+      ],
+      "expected_roots": [
+        "332c306188d35eb22ecb05d8c00446cd6a7a475f6615f46207cfaa713bb3e62c"
+      ]
+    },
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7],
+      "target_values": [1, 5, 7],
+      "proof_hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+        "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b"
+      ],
+      "expected_roots": [
+        "3b8b6eb231437092f6d9fbf8a0696b7cb446e40f1bf81ddb23d3eabb3080b0dd"
+      ]
+    },
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+      "target_values": [1, 10],
+      "proof_hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+        "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+        "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+        "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7",
+        "e799acb98a071c4884707e4bc8c093ba22571c8d84cc0223ab0c2c9327313a5b"
+      ],
+      "expected_roots": [
+        "37968ef73d30dda38ede8357d66593c72acd4f0eb9f7a1a9acfeb7de850c05b4",
+        "3cb920c113e8ce3ace35fc835e6ff83a6566c4c127ea67eebc0f5d25d2295ea2"
+      ]
+    },
+    {
+      "leaf_preimages": [0, 1, 2, 3, 4, 5, 6, 7],
+      "target_values": [0, 1, 2, 3, 4, 5, 6, 7],
+      "proof_hashes": [],
+      "expected_roots": [
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ]
+    }
+  ]
+}
+]
