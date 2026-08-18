@@ -5,42 +5,46 @@
 #include <node/utreexo/forest.h>
 
 #include <kernel/utreexo/hash.h>
+#include <kernel/utreexo/proof.h>
 #include <kernel/utreexo/stump.h>
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace node::utreexo {
 namespace {
 
-constexpr uint8_t FOREST_ROWS{63};
+constexpr uint8_t MAX_FOREST_ROWS{63};
 
 bool IsEmpty(const kernel::utreexo::Hash& hash)
 {
     return std::ranges::all_of(hash, [](unsigned char byte) { return byte == 0; });
 }
 
-kernel::utreexo::Hash Combine(const kernel::utreexo::Hash& left, const kernel::utreexo::Hash& right)
+uint8_t TreeRows(uint64_t num_leaves)
 {
-    if (IsEmpty(left)) return right;
-    if (IsEmpty(right)) return left;
-    return kernel::utreexo::ParentHash(left, right);
+    return num_leaves == 0 ? 0 : std::bit_width(num_leaves - 1);
 }
 
-uint64_t PositionMask()
+uint64_t PositionMask(uint8_t forest_rows)
 {
-    const unsigned __int128 width{static_cast<unsigned __int128>(2) << FOREST_ROWS};
+    const unsigned __int128 width{static_cast<unsigned __int128>(2) << forest_rows};
     return static_cast<uint64_t>(width - 1);
 }
 
-uint8_t DetectRow(uint64_t position)
+uint8_t DetectRow(uint64_t position, uint8_t forest_rows)
 {
     uint8_t row{0};
-    uint64_t marker{uint64_t{1} << FOREST_ROWS};
+    uint64_t marker{uint64_t{1} << forest_rows};
     while ((position & marker) != 0) {
         ++row;
         marker >>= 1;
@@ -48,23 +52,71 @@ uint8_t DetectRow(uint64_t position)
     return row;
 }
 
-uint64_t Parent(uint64_t position)
+uint64_t StartPositionAtRow(uint8_t row, uint8_t forest_rows)
 {
-    return (position >> 1) | (uint64_t{1} << FOREST_ROWS);
+    const unsigned __int128 width{static_cast<unsigned __int128>(2) << forest_rows};
+    return static_cast<uint64_t>(width - (static_cast<unsigned __int128>(2) << (forest_rows - row)));
 }
 
-uint64_t RootPosition(uint64_t num_leaves, uint8_t row)
+uint64_t Translate(uint64_t position, uint8_t from_rows, uint8_t to_rows)
 {
-    const unsigned __int128 mask{PositionMask()};
+    const uint8_t row{DetectRow(position, from_rows)};
+    if (row == 0) return position;
+    return position - StartPositionAtRow(row, from_rows) + StartPositionAtRow(row, to_rows);
+}
+
+uint64_t Parent(uint64_t position, uint8_t forest_rows)
+{
+    return (position >> 1) | (uint64_t{1} << forest_rows);
+}
+
+uint64_t LeftChild(uint64_t position, uint8_t forest_rows)
+{
+    return (position << 1) & PositionMask(forest_rows);
+}
+
+uint64_t RootPosition(uint64_t num_leaves, uint8_t row, uint8_t forest_rows)
+{
+    const unsigned __int128 mask{PositionMask(forest_rows)};
     const unsigned __int128 before{static_cast<unsigned __int128>(num_leaves) & (mask << (row + 1))};
-    const unsigned __int128 shifted{(before >> row) | (mask << (FOREST_ROWS + 1 - row))};
+    const unsigned __int128 shifted{(before >> row) | (mask << (forest_rows + 1 - row))};
     return static_cast<uint64_t>(shifted & mask);
 }
 
-bool IsRootPosition(uint64_t position, uint64_t num_leaves)
+bool IsRootPosition(uint64_t position, uint64_t num_leaves, uint8_t forest_rows)
 {
-    const uint8_t row{DetectRow(position)};
-    return ((num_leaves >> row) & 1) != 0 && RootPosition(num_leaves, row) == position;
+    const uint8_t row{DetectRow(position, forest_rows)};
+    return ((num_leaves >> row) & 1) != 0 &&
+        RootPosition(num_leaves, row, forest_rows) == position;
+}
+
+std::vector<uint64_t> ProofPositions(
+    std::vector<uint64_t> targets, uint64_t num_leaves, uint8_t forest_rows)
+{
+    std::sort(targets.begin(), targets.end());
+    std::vector<uint64_t> proof_positions;
+    proof_positions.reserve(targets.size() * (forest_rows + 1));
+
+    for (uint8_t row{0}; row <= forest_rows; ++row) {
+        for (size_t i{0}; i < targets.size(); ++i) {
+            const uint64_t target{targets[i]};
+            if (DetectRow(target, forest_rows) != row ||
+                IsRootPosition(target, num_leaves, forest_rows)) {
+                continue;
+            }
+
+            if (i + 1 < targets.size() && (target | 1) == targets[i + 1]) {
+                targets[i] = Parent(target, forest_rows);
+                ++i;
+                continue;
+            }
+
+            proof_positions.push_back(target ^ 1);
+            targets[i] = Parent(target, forest_rows);
+        }
+        std::sort(targets.begin(), targets.end());
+    }
+    return proof_positions;
 }
 
 } // namespace
@@ -75,42 +127,186 @@ std::string_view ForestErrorString(ForestError error)
     case ForestError::EMPTY_LEAF: return "empty leaf";
     case ForestError::MISSING_LEAF: return "missing leaf";
     case ForestError::DUPLICATE_LEAF: return "duplicate leaf";
+    case ForestError::MISSING_NODE: return "missing forest node";
     case ForestError::LEAF_COUNT_OVERFLOW: return "leaf count overflow";
     }
     return "unknown forest error";
 }
 
-kernel::utreexo::Hash Forest::GetNode(uint64_t position) const
+std::optional<uint64_t> Forest::GetPosition(const std::shared_ptr<Node>& node) const
 {
-    const auto it{m_nodes.find(position)};
-    return it == m_nodes.end() ? kernel::utreexo::Hash{} : it->second;
+    std::vector<bool> right_path;
+    std::shared_ptr<Node> current{node};
+    while (const auto parent = current->parent.lock()) {
+        right_path.push_back(parent->right.get() == current.get());
+        current = parent;
+    }
+
+    const uint8_t forest_rows{TreeRows(m_stump.num_leaves)};
+    size_t root_index{0};
+    for (int row{forest_rows}; row >= 0; --row) {
+        if (((m_stump.num_leaves >> row) & 1) == 0) continue;
+        if (root_index >= m_roots.size()) return std::nullopt;
+        if (m_roots[root_index].get() == current.get()) {
+            uint64_t position{RootPosition(m_stump.num_leaves, row, forest_rows)};
+            for (auto it{right_path.rbegin()}; it != right_path.rend(); ++it) {
+                position = LeftChild(position, forest_rows) + (*it ? 1 : 0);
+            }
+            return position;
+        }
+        ++root_index;
+    }
+    return std::nullopt;
 }
 
-void Forest::SetNode(uint64_t position, const kernel::utreexo::Hash& hash)
+std::shared_ptr<Forest::Node> Forest::GetNode(uint64_t position) const
 {
-    if (IsEmpty(hash)) {
-        m_nodes.erase(position);
-    } else {
-        m_nodes.insert_or_assign(position, hash);
+    const uint8_t forest_rows{TreeRows(m_stump.num_leaves)};
+    const uint8_t target_row{DetectRow(position, forest_rows)};
+    size_t root_index{0};
+
+    for (int row{forest_rows}; row >= 0; --row) {
+        if (((m_stump.num_leaves >> row) & 1) == 0) continue;
+        if (root_index >= m_roots.size()) return {};
+        const std::shared_ptr<Node>& root{m_roots[root_index++]};
+        if (target_row > row) continue;
+
+        uint64_t ancestor{position};
+        std::vector<bool> right_path;
+        for (uint8_t current_row{target_row}; current_row < row; ++current_row) {
+            right_path.push_back((ancestor & 1) != 0);
+            ancestor = Parent(ancestor, forest_rows);
+        }
+        if (ancestor != RootPosition(m_stump.num_leaves, row, forest_rows)) continue;
+
+        std::shared_ptr<Node> node{root};
+        for (auto it{right_path.rbegin()}; it != right_path.rend(); ++it) {
+            node = *it ? node->right : node->left;
+            if (!node) return {};
+        }
+        return node;
     }
+    return {};
+}
+
+void Forest::DeleteNode(const std::shared_ptr<Node>& node)
+{
+    const std::shared_ptr<Node> parent{node->parent.lock()};
+    if (!parent) {
+        const auto root{std::ranges::find_if(m_roots, [&](const auto& candidate) {
+            return candidate.get() == node.get();
+        })};
+        if (root != m_roots.end()) *root = std::make_shared<Node>();
+        return;
+    }
+
+    const std::shared_ptr<Node> sibling{
+        parent->left.get() == node.get() ? parent->right : parent->left};
+    const std::shared_ptr<Node> grandparent{parent->parent.lock()};
+    sibling->parent = grandparent;
+
+    if (!grandparent) {
+        const auto root{std::ranges::find_if(m_roots, [&](const auto& candidate) {
+            return candidate.get() == parent.get();
+        })};
+        if (root != m_roots.end()) *root = sibling;
+        return;
+    }
+
+    if (grandparent->left.get() == parent.get()) {
+        grandparent->left = sibling;
+    } else {
+        grandparent->right = sibling;
+    }
+    for (std::shared_ptr<Node> current{grandparent}; current; current = current->parent.lock()) {
+        current->hash = kernel::utreexo::ParentHash(current->left->hash, current->right->hash);
+    }
+}
+
+void Forest::AddLeaf(const kernel::utreexo::Hash& hash)
+{
+    auto node{std::make_shared<Node>()};
+    node->hash = hash;
+    node->leaf = true;
+    m_leaves.emplace(hash, node);
+
+    uint64_t leaves{m_stump.num_leaves};
+    while ((leaves & 1) != 0) {
+        std::shared_ptr<Node> root{m_roots.back()};
+        m_roots.pop_back();
+        if (IsEmpty(root->hash)) {
+            leaves >>= 1;
+            continue;
+        }
+
+        auto parent{std::make_shared<Node>()};
+        parent->hash = kernel::utreexo::ParentHash(root->hash, node->hash);
+        parent->left = root;
+        parent->right = node;
+        root->parent = parent;
+        node->parent = parent;
+        node = std::move(parent);
+        leaves >>= 1;
+    }
+    m_roots.push_back(std::move(node));
+    ++m_stump.num_leaves;
 }
 
 void Forest::RefreshRoots()
 {
     m_stump.roots.clear();
-    m_stump.roots.reserve(std::popcount(m_stump.num_leaves));
-    for (int row{FOREST_ROWS}; row >= 0; --row) {
-        if (((m_stump.num_leaves >> row) & 1) != 0) {
-            m_stump.roots.push_back(GetNode(RootPosition(m_stump.num_leaves, row)));
-        }
-    }
+    m_stump.roots.reserve(m_roots.size());
+    for (const auto& root : m_roots) m_stump.roots.push_back(root->hash);
+}
+
+size_t Forest::NodeCount() const
+{
+    const std::function<size_t(const std::shared_ptr<Node>&)> count = [&](const auto& node) {
+        if (!node) return size_t{0};
+        return size_t{1} + count(node->left) + count(node->right);
+    };
+    size_t total{0};
+    for (const auto& root : m_roots) total += count(root);
+    return total;
 }
 
 void Forest::Clear()
 {
-    m_nodes.clear();
-    m_positions.clear();
+    m_roots.clear();
+    m_leaves.clear();
     m_stump = {};
+}
+
+util::Expected<kernel::utreexo::Proof, ForestError> Forest::Prove(
+    std::span<const kernel::utreexo::Hash> leaves) const
+{
+    kernel::utreexo::Proof proof;
+    proof.targets.reserve(leaves.size());
+    std::vector<uint64_t> internal_targets;
+    internal_targets.reserve(leaves.size());
+
+    std::set<kernel::utreexo::Hash> requested;
+    const uint8_t forest_rows{TreeRows(m_stump.num_leaves)};
+    for (const auto& hash : leaves) {
+        if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
+        if (!requested.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
+        const auto leaf{m_leaves.find(hash)};
+        if (leaf == m_leaves.end()) return util::Unexpected{ForestError::MISSING_LEAF};
+        const auto position{GetPosition(leaf->second)};
+        if (!position) return util::Unexpected{ForestError::MISSING_NODE};
+        internal_targets.push_back(*position);
+        proof.targets.push_back(Translate(*position, forest_rows, MAX_FOREST_ROWS));
+    }
+
+    const std::vector<uint64_t> positions{
+        ProofPositions(internal_targets, m_stump.num_leaves, forest_rows)};
+    proof.hashes.reserve(positions.size());
+    for (const uint64_t position : positions) {
+        const std::shared_ptr<Node> node{GetNode(position)};
+        if (!node) return util::Unexpected{ForestError::MISSING_NODE};
+        proof.hashes.push_back(node->hash);
+    }
+    return proof;
 }
 
 util::Expected<void, ForestError> Forest::Modify(
@@ -122,50 +318,36 @@ util::Expected<void, ForestError> Forest::Modify(
     }
 
     std::set<kernel::utreexo::Hash> deleted;
+    std::vector<std::pair<uint64_t, std::shared_ptr<Node>>> deletion_nodes;
+    deletion_nodes.reserve(deletions.size());
     for (const auto& hash : deletions) {
         if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
         if (!deleted.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
-        if (!m_positions.contains(hash)) return util::Unexpected{ForestError::MISSING_LEAF};
+        const auto leaf{m_leaves.find(hash)};
+        if (leaf == m_leaves.end()) return util::Unexpected{ForestError::MISSING_LEAF};
+        const auto position{GetPosition(leaf->second)};
+        if (!position) return util::Unexpected{ForestError::MISSING_NODE};
+        deletion_nodes.emplace_back(*position, leaf->second);
     }
 
     std::set<kernel::utreexo::Hash> added;
     for (const auto& hash : additions) {
         if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
         if (!added.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
-        if (m_positions.contains(hash) && !deleted.contains(hash)) {
+        if (m_leaves.contains(hash) && !deleted.contains(hash)) {
             return util::Unexpected{ForestError::DUPLICATE_LEAF};
         }
     }
 
-    for (const auto& hash : deletions) {
-        uint64_t position{m_positions.at(hash)};
-        m_positions.erase(hash);
-        SetNode(position, {});
-
-        while (!IsRootPosition(position, m_stump.num_leaves)) {
-            const uint64_t sibling{position ^ 1};
-            const uint64_t left{position & 1 ? sibling : position};
-            const uint64_t right{position & 1 ? position : sibling};
-            position = Parent(position);
-            SetNode(position, Combine(GetNode(left), GetNode(right)));
-        }
+    std::sort(deletion_nodes.begin(), deletion_nodes.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    for (const auto& [position, node] : deletion_nodes) {
+        (void)position;
+        m_leaves.erase(node->hash);
+        DeleteNode(node);
     }
-
-    for (const auto& hash : additions) {
-        const uint64_t leaf_position{m_stump.num_leaves};
-        m_positions.emplace(hash, leaf_position);
-        SetNode(leaf_position, hash);
-
-        uint64_t position{leaf_position};
-        for (uint8_t row{0}; ((m_stump.num_leaves >> row) & 1) != 0; ++row) {
-            const uint64_t sibling{position ^ 1};
-            const uint64_t left{position & 1 ? sibling : position};
-            const uint64_t right{position & 1 ? position : sibling};
-            position = Parent(position);
-            SetNode(position, Combine(GetNode(left), GetNode(right)));
-        }
-        ++m_stump.num_leaves;
-    }
+    for (const auto& hash : additions) AddLeaf(hash);
 
     RefreshRoots();
     return {};

@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,23 @@ std::vector<Hash> ParseHashes(const UniValue& values)
     hashes.reserve(values.size());
     for (const UniValue& value : values.getValues()) hashes.push_back(ParseHash(value.get_str()));
     return hashes;
+}
+
+std::vector<uint64_t> ParseTargets(const UniValue& values)
+{
+    std::vector<uint64_t> targets;
+    targets.reserve(values.size());
+    for (const UniValue& value : values.getValues()) {
+        targets.push_back(value.getInt<uint64_t>());
+    }
+    return targets;
+}
+
+std::string TargetsString(std::span<const uint64_t> targets)
+{
+    std::ostringstream output;
+    for (const uint64_t target : targets) output << target << ' ';
+    return output.str();
 }
 
 std::vector<Hash> ParsePreimages(const UniValue& values)
@@ -131,6 +149,18 @@ BOOST_AUTO_TEST_CASE(reject_invalid_modifications_atomically)
     BOOST_CHECK(forest.GetStump() == before);
 }
 
+BOOST_AUTO_TEST_CASE(reject_invalid_proof_requests)
+{
+    const Hash leaf{HashPreimage(1)};
+    const Hash missing{HashPreimage(2)};
+    Forest forest;
+    BOOST_REQUIRE(forest.Modify({}, std::array<Hash, 1>{leaf}).has_value());
+
+    CheckError(forest.Prove(std::array<Hash, 1>{missing}), ForestError::MISSING_LEAF);
+    CheckError(forest.Prove(std::array<Hash, 2>{leaf, leaf}), ForestError::DUPLICATE_LEAF);
+    CheckError(forest.Prove(std::array<Hash, 1>{Hash{}}), ForestError::EMPTY_LEAF);
+}
+
 BOOST_AUTO_TEST_CASE(floresta_differential_vectors)
 {
     const char* path{std::getenv("UTREEXO_DIFFERENTIAL_VECTORS")};
@@ -147,17 +177,30 @@ BOOST_AUTO_TEST_CASE(floresta_differential_vectors)
     BOOST_REQUIRE(!tests.empty());
 
     Forest forest;
+    size_t vector_index{0};
     for (const UniValue& test : tests.getValues()) {
         BOOST_CHECK_EQUAL(forest.GetStump().num_leaves,
                           test["parent_num_leaves"].getInt<uint64_t>());
         BOOST_CHECK(forest.GetStump().roots == ParseHashes(test["parent_roots"]));
 
+        const std::vector<Hash> deletions{ParseHashes(test["deletions"])};
+        const auto proof{forest.Prove(deletions)};
+        if (!proof) BOOST_FAIL(node::utreexo::ForestErrorString(proof.error()));
+        const std::vector<uint64_t> expected_targets{ParseTargets(test["targets"])};
+        BOOST_CHECK_MESSAGE(proof->targets == expected_targets,
+            "vector " << vector_index << ": got " << TargetsString(proof->targets)
+                      << "expected " << TargetsString(expected_targets));
+        BOOST_CHECK(proof->hashes == ParseHashes(test["proof_hashes"]));
+        const auto verified{forest.GetStump().Verify(deletions, *proof)};
+        if (!verified) BOOST_FAIL(kernel::utreexo::ErrorString(verified.error()));
+
         const auto modified{forest.Modify(
-            ParseHashes(test["deletions"]), ParseHashes(test["additions"]))};
+            deletions, ParseHashes(test["additions"]))};
         if (!modified) BOOST_FAIL(node::utreexo::ForestErrorString(modified.error()));
         BOOST_CHECK_EQUAL(forest.GetStump().num_leaves,
                           test["expected_num_leaves"].getInt<uint64_t>());
         BOOST_CHECK(forest.GetStump().roots == ParseHashes(test["expected_roots"]));
+        ++vector_index;
     }
 }
 
