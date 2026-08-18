@@ -88,4 +88,42 @@ BOOST_AUTO_TEST_CASE(reject_invalid_positions_and_oversized_payload)
     BOOST_CHECK(!store.Write(oversized).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(recover_rejects_truncated_committed_data)
+{
+    const fs::path path{m_path_root / "truncated_committed_proof_store"};
+    node::utreexo::ProofStore store{path};
+    BOOST_REQUIRE(store.Recover(FlatFilePos{0, 0}).has_value());
+    const auto position{store.Write(std::vector<unsigned char>{0x01, 0x02, 0x03})};
+    BOOST_REQUIRE(position.has_value());
+    BOOST_REQUIRE(store.Commit().has_value());
+
+    std::error_code error;
+    fs::resize_file(path / "upr00000.dat", store.GetNextPosition().nPos - 1, error);
+    BOOST_REQUIRE(!error);
+
+    node::utreexo::ProofStore recovered{path};
+    const auto result{recovered.Recover(store.GetNextPosition())};
+    BOOST_CHECK(!result.has_value());
+    BOOST_CHECK_EQUAL(result.error(), "committed Utreexo proof file is missing or truncated");
+}
+
+BOOST_AUTO_TEST_CASE(recover_removes_all_later_files_across_gaps)
+{
+    const fs::path path{m_path_root / "gapped_proof_store"};
+    node::utreexo::ProofStore store{path};
+    BOOST_REQUIRE(store.Recover(FlatFilePos{0, 0}).has_value());
+
+    for (const char* name : {"upr00001.dat", "upr00003.dat", "unrelated.dat"}) {
+        FILE* file{fsbridge::fopen(path / name, "wb")};
+        BOOST_REQUIRE(file != nullptr);
+        BOOST_REQUIRE_EQUAL(std::fputc(0, file), 0);
+        BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+    }
+
+    BOOST_REQUIRE(store.Recover(FlatFilePos{0, 0}).has_value());
+    BOOST_CHECK(!fs::exists(path / "upr00001.dat"));
+    BOOST_CHECK(!fs::exists(path / "upr00003.dat"));
+    BOOST_CHECK(fs::exists(path / "unrelated.dat"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

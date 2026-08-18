@@ -193,7 +193,22 @@ class UtreexoP2PTest(BitcoinTestFramework):
             self.log.info("Sync an unmodified Floresta daemon exclusively from this Core node")
             self.run_floresta_daemon(daemon, wallet)
 
-        self.log.info("Reload the append-only archive and serve its oldest proof")
+        self.log.info("Follow a two-block reorg without serving orphaned archive entries")
+        orphan_tip = node.getbestblockhash()
+        fork_height = node.getblockcount() - 2
+        node.invalidateblock(node.getblockhash(fork_height + 1))
+        self.wait_for_index()
+        self.generate(wallet, 2)
+        self.wait_for_index()
+        replacement_tip = node.getbestblockhash()
+        assert replacement_tip != orphan_tip
+        replacement = self.request(peer, replacement_tip)
+        assert_equal(replacement.block_hash, int(replacement_tip, 16))
+        peer.last_message.pop("uproof", None)
+        peer.send_and_ping(msg_getuproof(block_hash=int(orphan_tip, 16)))
+        assert "uproof" not in peer.last_message
+
+        self.log.info("Reload the append-only archive after reorg and serve oldest and newest proofs")
         self.restart_node(0, ["-utreexo=archive"])
         self.wait_for_index()
         peer = node.add_p2p_connection(P2PInterface())
@@ -202,6 +217,11 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert_equal(genesis.targets, [])
         assert_equal(genesis.proof_hashes, [])
         assert_equal(genesis.leaf_data, [])
+        restarted_tip = self.request(peer, replacement_tip)
+        assert_equal(restarted_tip.block_hash, int(replacement_tip, 16))
+        peer.last_message.pop("uproof", None)
+        peer.send_and_ping(msg_getuproof(block_hash=int(orphan_tip, 16)))
+        assert "uproof" not in peer.last_message
 
 
 if __name__ == "__main__":

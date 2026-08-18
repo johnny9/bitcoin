@@ -12,15 +12,45 @@
 #include <util/fs_helpers.h>
 #include <util/syserror.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace node::utreexo {
+namespace {
+
+std::optional<int32_t> ProofFileNumber(const fs::path& path)
+{
+    const std::string name{path.filename().string()};
+    constexpr std::string_view prefix{"upr"};
+    constexpr std::string_view suffix{".dat"};
+    if (!name.starts_with(prefix) || !name.ends_with(suffix) ||
+        name.size() <= prefix.size() + suffix.size()) {
+        return std::nullopt;
+    }
+
+    const std::string_view number{name.data() + prefix.size(),
+                                  name.size() - prefix.size() - suffix.size()};
+    if (!std::ranges::all_of(number, [](char ch) { return ch >= '0' && ch <= '9'; })) {
+        return std::nullopt;
+    }
+    int32_t result;
+    const auto [end, error]{std::from_chars(number.data(), number.data() + number.size(), result)};
+    if (error != std::errc{} || end != number.data() + number.size() || result < 0) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+} // namespace
 
 ProofStore::ProofStore(const fs::path& path)
     : m_path{path}, m_files{path, "upr", FILE_CHUNK_SIZE}
@@ -30,25 +60,34 @@ ProofStore::ProofStore(const fs::path& path)
 
 util::Expected<void, std::string> ProofStore::Recover(const FlatFilePos& committed_pos)
 {
-    if (committed_pos.IsNull() || committed_pos.nFile < 0) {
+    if (committed_pos.IsNull() || committed_pos.nFile < 0 ||
+        committed_pos.nPos > FILE_MAX_SIZE) {
         return util::Unexpected{std::string{"invalid committed Utreexo proof position"}};
     }
 
     // The current file may contain preallocation or a record written before a
     // failed BaseIndex commit. Truncate it to the last position jointly
     // committed by the index database.
-    if (fs::exists(m_files.FileName(FlatFilePos{committed_pos.nFile, 0})) &&
-        !m_files.Flush(committed_pos, /*finalize=*/true)) {
+    const fs::path committed_path{m_files.FileName(FlatFilePos{committed_pos.nFile, 0})};
+    if (committed_pos.nPos != 0) {
+        std::error_code error;
+        const uintmax_t size{fs::file_size(committed_path, error)};
+        if (error || size < committed_pos.nPos) {
+            return util::Unexpected{std::string{"committed Utreexo proof file is missing or truncated"}};
+        }
+    }
+    if (fs::exists(committed_path) && !m_files.Flush(committed_pos, /*finalize=*/true)) {
         return util::Unexpected{std::string{"cannot truncate Utreexo proof store"}};
     }
 
     // A crash during file rotation can leave later files that have no durable
     // index entries. They are never valid beyond the committed append cursor.
-    for (int32_t file{committed_pos.nFile + 1};; ++file) {
-        const fs::path path{m_files.FileName(FlatFilePos{file, 0})};
-        if (!fs::exists(path)) break;
+    // Scan the directory rather than stopping at the first numbering gap.
+    for (const fs::directory_entry& entry : fs::directory_iterator{m_path}) {
+        const std::optional<int32_t> file{ProofFileNumber(entry.path())};
+        if (!file || *file <= committed_pos.nFile) continue;
         std::error_code error;
-        fs::remove(path, error);
+        fs::remove(entry.path(), error);
         if (error) {
             return util::Unexpected{std::string{"cannot remove uncommitted Utreexo proof file: "} +
                                     error.message()};
@@ -106,8 +145,19 @@ util::Expected<std::vector<unsigned char>, std::string> ProofStore::Read(
     const ProofDiskPosition& position) const
 {
     try {
-        if (position.file_pos.IsNull() || position.payload_size > MAX_PAYLOAD_SIZE) {
+        const uint64_t record_end{static_cast<uint64_t>(position.file_pos.nPos) +
+                                  RECORD_OVERHEAD + position.payload_size};
+        if (position.file_pos.IsNull() || position.file_pos.nFile < 0 ||
+            position.file_pos.nPos > FILE_MAX_SIZE ||
+            position.payload_size > MAX_PAYLOAD_SIZE || record_end > FILE_MAX_SIZE) {
             return util::Unexpected{std::string{"invalid Utreexo proof position"}};
+        }
+
+        const fs::path path{m_files.FileName(FlatFilePos{position.file_pos.nFile, 0})};
+        std::error_code error;
+        const uintmax_t size{fs::file_size(path, error)};
+        if (error || size < record_end) {
+            return util::Unexpected{std::string{"Utreexo proof record is missing or truncated"}};
         }
 
         AutoFile file{m_files.Open(position.file_pos, /*read_only=*/true)};
