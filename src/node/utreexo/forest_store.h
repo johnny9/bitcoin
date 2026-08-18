@@ -107,7 +107,7 @@ public:
     util::Expected<std::vector<uint64_t>, ForestError> GetLeafPositions(
         std::span<const kernel::utreexo::Hash> leaves) const;
 
-    /** Enter deferred-hashing mode. Only a new, empty Forest may enter it. */
+    /** Enter deferred-hashing mode from the current fully hashed Forest. */
     util::Expected<void, std::string> StartRecording();
 
     /** Atomically record one block's topology and leaf-position changes without proofs. */

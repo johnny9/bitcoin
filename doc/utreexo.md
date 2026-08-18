@@ -155,11 +155,13 @@ pass; only a final synchronous batch publishes the checkpoint roots and switches
 normal proof-producing mode. Progress is logged every 30 seconds. The resulting `NumLeaves` and
 ordered roots must exactly match the pinned checkpoint before indexing continues.
 
-Record mode is only an optimization for a new bridge build. Archive mode must construct every
-historical proof and therefore uses normal hashing from genesis. Roots mode likewise preserves
-every historical Stump. An existing normally hashed bridge remains compatible and continues in
-normal mode; using record mode for a replacement build requires `-reindex-utreexo`. A persisted
-record-mode Forest must be resumed with `-utreexo=bridge` or explicitly rebuilt.
+Record mode is only used by bridge mode. Archive mode must construct every historical proof and
+therefore uses normal hashing from genesis. Roots mode likewise preserves every historical Stump.
+When a bridge opens an existing fully hashed Forest below the checkpoint, it durably switches that
+Forest into record mode without discarding its topology, leaf map, or completed block progress.
+The last fully hashed Stump remains the crash-recovery boundary until the next `BaseIndex` commit;
+subsequent intermediate Stumps and proofs are deliberately unavailable. A persisted record-mode
+Forest must be resumed with `-utreexo=bridge` or explicitly rebuilt.
 
 Each block update records the prior values of every changed node and leaf key. The changed keys,
 per-block undo, and new Forest metadata are written in one LevelDB WAL batch, using atomic batch

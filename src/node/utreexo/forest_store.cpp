@@ -1001,11 +1001,12 @@ public:
     util::Expected<void, std::string> StartRecording()
     {
         if (m_recording) return {};
-        if (m_metadata.height != -1 || !m_metadata.block_hash.IsNull() ||
-            m_metadata.num_leaves != 0 || m_metadata.node_count != 0) {
-            return util::Unexpected{std::string{"only an empty Forest can enter record mode"}};
-        }
         try {
+            // The current hashes are already durable before this synchronous
+            // marker is published. Record mode keeps the topology and leaf
+            // map, permits interior hashes to become stale, and reconstructs
+            // every one of them in FinishRecording(). This is equally safe
+            // for an empty Forest and for a fully hashed partial bootstrap.
             CDBBatch batch(*m_db);
             batch.Write(DB_RECORDING, true);
             WriteBatchTimed(batch, /*sync=*/true);

@@ -268,4 +268,99 @@ BOOST_FIXTURE_TEST_CASE(record_mode_checkpoint_transition, TestChain100Setup)
     index.Stop();
 }
 
+BOOST_FIXTURE_TEST_CASE(record_mode_preserves_existing_forest_progress, TestChain100Setup)
+{
+    const CBlockIndex* transition_tip;
+    {
+        LOCK(cs_main);
+        transition_tip = m_node.chainman->ActiveChain().Tip();
+    }
+    BOOST_REQUIRE(transition_tip);
+    const int transition_height{transition_tip->nHeight};
+
+    // Model a bridge built by an older binary: its Forest is complete but it
+    // has not yet reached the compatibility checkpoint or entered record mode.
+    {
+        UtreexoIndex existing{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                              /*f_memory=*/false, /*f_wipe=*/true, UtreexoMode::ROOTS};
+        BOOST_REQUIRE(existing.Init());
+        existing.Sync();
+        BOOST_REQUIRE(existing.LookUpState(*transition_tip));
+        Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+        m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+        existing.Stop();
+    }
+
+    constexpr int EXTRA_BLOCKS{30};
+    for (int i{0}; i < EXTRA_BLOCKS; ++i) {
+        CreateAndProcessBlock({}, CScript() << OP_TRUE);
+    }
+    std::vector<const CBlockIndex*> chain;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
+        for (int height{0}; height <= tip->nHeight; ++height) {
+            chain.push_back(m_node.chainman->ActiveChain()[height]);
+        }
+    }
+    const int checkpoint_height{transition_height + 20};
+    BOOST_REQUIRE_GT(chain.size(), static_cast<size_t>(checkpoint_height + 1));
+
+    UtreexoState checkpoint_state;
+    UtreexoState tip_state;
+    {
+        UtreexoIndex oracle{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                            /*f_memory=*/true};
+        BOOST_REQUIRE(oracle.Init());
+        oracle.Sync();
+        const auto checkpoint{oracle.LookUpState(*chain[checkpoint_height])};
+        const auto tip{oracle.LookUpState(*chain.back())};
+        BOOST_REQUIRE(checkpoint);
+        BOOST_REQUIRE(tip);
+        checkpoint_state = *checkpoint;
+        tip_state = *tip;
+        oracle.Stop();
+    }
+    const kernel::utreexo::Checkpoint checkpoint{
+        .height = checkpoint_height,
+        .block_hash = chain[checkpoint_height]->GetBlockHash(),
+        .stump = kernel::utreexo::Stump{
+            .num_leaves = checkpoint_state.num_leaves,
+            .roots = checkpoint_state.roots,
+        },
+    };
+
+    UtreexoIndex upgraded{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                          /*f_memory=*/false, /*f_wipe=*/false, UtreexoMode::BRIDGE,
+                          /*signet_challenge=*/{}, checkpoint};
+    BOOST_REQUIRE(upgraded.Init());
+    // Init durably changes only the mode marker. The prior tip and its complete
+    // Stump remain the authenticated recovery boundary.
+    BOOST_CHECK(upgraded.GetStorageInfo().recording);
+    BOOST_REQUIRE(upgraded.LookUpState(*transition_tip));
+    BOOST_CHECK(!upgraded.GetCurrentState());
+
+    // Exercise a restart in the marker-only transition window, before a
+    // deferred-hash block has been appended or the BaseIndex marker rewritten.
+    upgraded.Stop();
+    BOOST_REQUIRE(upgraded.Init());
+    BOOST_CHECK(upgraded.GetStorageInfo().recording);
+    BOOST_REQUIRE(upgraded.LookUpState(*transition_tip));
+
+    upgraded.Sync();
+    BOOST_CHECK(!upgraded.GetStorageInfo().recording);
+    BOOST_CHECK(upgraded.IsCheckpointVerified());
+    BOOST_CHECK(upgraded.IsProofReady());
+    BOOST_CHECK(upgraded.CanServeProofs());
+    BOOST_CHECK_EQUAL(upgraded.GetStorageInfo().stats.hash_all_calls, 1U);
+    const auto indexed_checkpoint{upgraded.LookUpState(*chain[checkpoint_height])};
+    const auto indexed_tip{upgraded.LookUpState(*chain.back())};
+    BOOST_REQUIRE(indexed_checkpoint);
+    BOOST_REQUIRE(indexed_tip);
+    BOOST_CHECK(*indexed_checkpoint == checkpoint_state);
+    BOOST_CHECK(*indexed_tip == tip_state);
+    BOOST_REQUIRE(upgraded.LookUpProof(*chain[checkpoint_height + 1]));
+    upgraded.Stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

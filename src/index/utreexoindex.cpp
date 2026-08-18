@@ -166,15 +166,21 @@ StumpRecord ForestRecord(const node::utreexo::ForestStore& forest)
     return ToRecord(forest.GetStump());
 }
 
-bool MatchesForest(const node::utreexo::ForestStore& forest, const StumpRecord& record)
-{
-    const StumpRecord current{ForestRecord(forest)};
-    return current.num_leaves == record.num_leaves && current.roots == record.roots;
-}
-
 bool IsComplete(const StumpRecord& record)
 {
     return record.roots.size() == static_cast<size_t>(std::popcount(record.num_leaves));
+}
+
+bool MatchesForest(const node::utreexo::ForestStore& forest, const StumpRecord& record)
+{
+    const StumpRecord current{ForestRecord(forest)};
+    if (current.num_leaves == record.num_leaves && current.roots == record.roots) return true;
+    // A synchronous normal-to-record transition can be newer than the
+    // separately committed BaseIndex marker. Until the first recorded block,
+    // the Forest's last fully hashed Stump still authenticates that complete
+    // marker. After a crash with recorded blocks ahead, reconciliation first
+    // rewinds them to this boundary before taking this path.
+    return forest.IsRecording() && IsComplete(record) && Matches(forest.GetStump(), record);
 }
 
 LeafRecord ToRecord(const kernel::utreexo::LeafData& leaf)
@@ -559,16 +565,6 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
                  "-reindex-utreexo", GetName());
         return false;
     }
-    if (!block && m_mode == UtreexoMode::BRIDGE && m_checkpoint &&
-        m_forest->GetHeight() == -1 && m_forest->GetNumLeaves() == 0 &&
-        !m_forest->IsRecording()) {
-        if (const auto started{m_forest->StartRecording()}; !started) {
-            LogError("Cannot start %s Forest record mode: %s", GetName(), started.error());
-            return false;
-        }
-        LogInfo("Utreexo bridge bootstrap is recording topology until checkpoint height %d\n",
-                m_checkpoint->height);
-    }
     if (!ReconcileForest(block)) return false;
     // The BaseIndex locator may already describe this reconciled tip. Make
     // the Forest durable before pruning recovery records from the other DB.
@@ -591,6 +587,15 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
     }
 
     if (!ValidateCheckpoint(block)) return false;
+    if (m_mode == UtreexoMode::BRIDGE && m_checkpoint &&
+        m_forest->GetHeight() < m_checkpoint->height && !m_forest->IsRecording()) {
+        if (const auto started{m_forest->StartRecording()}; !started) {
+            LogError("Cannot start %s Forest record mode: %s", GetName(), started.error());
+            return false;
+        }
+        LogInfo("Utreexo bridge bootstrap is recording topology from height %d until "
+                "checkpoint height %d\n", m_forest->GetHeight(), m_checkpoint->height);
+    }
     if (block) {
         if (const auto pruned{m_forest->PruneUndo(block->hash, block->height)}; !pruned) {
             LogError("Cannot prune %s Forest recovery data: %s", GetName(), pruned.error());
