@@ -21,6 +21,39 @@
 
 namespace node::utreexo {
 
+struct ForestStoreStats {
+    uint64_t cache_hits{0};
+    uint64_t cache_misses{0};
+    uint64_t cache_evictions{0};
+    uint64_t node_db_reads{0};
+    uint64_t leaf_db_reads{0};
+    uint64_t node_writes{0};
+    uint64_t leaf_writes{0};
+    uint64_t write_batches{0};
+    uint64_t write_stalls{0};
+    uint64_t apply_calls{0};
+    uint64_t apply_total_us{0};
+    uint64_t apply_max_us{0};
+    uint64_t modify_calls{0};
+    uint64_t modify_total_us{0};
+    uint64_t modify_max_us{0};
+    uint64_t proof_calls{0};
+    uint64_t proof_failures{0};
+    uint64_t proof_total_us{0};
+    uint64_t proof_max_us{0};
+    uint64_t proof_p50_us{0};
+    uint64_t proof_p95_us{0};
+    uint64_t db_write_total_us{0};
+    uint64_t db_write_max_us{0};
+    uint64_t disk_bytes{0};
+    uint64_t db_memory_bytes{0};
+    uint64_t leveldb_files{0};
+    uint64_t leveldb_table_bytes{0};
+    uint64_t compaction_total_us{0};
+    uint64_t compaction_read_bytes{0};
+    uint64_t compaction_write_bytes{0};
+};
+
 /**
  * Durable Forest storage with per-node records and per-block undo.
  *
@@ -52,6 +85,7 @@ public:
     size_t UndoCount() const;
     size_t CachedNodeCount() const;
     size_t NodeCacheCapacity() const;
+    ForestStoreStats GetStats() const;
 
     util::Expected<kernel::utreexo::Proof, ForestError> Prove(
         std::span<const kernel::utreexo::Hash> leaves) const;

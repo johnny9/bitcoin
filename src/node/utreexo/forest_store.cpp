@@ -10,10 +10,14 @@
 #include <kernel/utreexo/stump.h>
 #include <serialize.h>
 #include <uint256.h>
+#include <util/byte_units.h>
 #include <util/expected.h>
+#include <util/time.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -22,9 +26,11 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,6 +48,16 @@ constexpr uint8_t MAX_FOREST_ROWS{63};
 // Includes the unordered-map/list bookkeeping and allocator overhead, not
 // only the serialized 57-byte NodeRecord.
 constexpr size_t NODE_CACHE_ENTRY_BYTES{256};
+constexpr auto WRITE_STALL_THRESHOLD{100ms};
+constexpr std::array<uint64_t, 15> PROOF_LATENCY_BUCKETS_US{
+    10, 50, 100, 250, 500, 1'000, 2'500, 5'000,
+    10'000, 25'000, 50'000, 100'000, 250'000, 500'000, 1'000'000};
+
+uint64_t ElapsedMicros(SteadyClock::time_point start)
+{
+    return static_cast<uint64_t>(std::max<int64_t>(
+        0, Ticks<std::chrono::microseconds>(SteadyClock::now() - start)));
+}
 
 struct NodeRecord {
     uint64_t parent{0};
@@ -327,6 +343,8 @@ private:
         std::list<uint64_t>::iterator position;
     };
 
+    fs::path m_path;
+    bool m_memory;
     std::unique_ptr<CDBWrapper> m_db;
     size_t m_undo_retention;
     MetadataRecord m_metadata;
@@ -334,6 +352,88 @@ private:
     size_t m_node_cache_capacity;
     mutable std::list<uint64_t> m_node_lru;
     mutable std::unordered_map<uint64_t, CacheEntry> m_node_cache;
+    mutable ForestStoreStats m_stats;
+    mutable std::array<uint64_t, PROOF_LATENCY_BUCKETS_US.size() + 1> m_proof_histogram{};
+
+    uint64_t WriteBatchTimed(CDBBatch& batch, bool sync)
+    {
+        const auto start{SteadyClock::now()};
+        m_db->WriteBatch(batch, sync);
+        const uint64_t elapsed{ElapsedMicros(start)};
+        ++m_stats.write_batches;
+        m_stats.db_write_total_us += elapsed;
+        m_stats.db_write_max_us = std::max(m_stats.db_write_max_us, elapsed);
+        if (elapsed >= static_cast<uint64_t>(
+                Ticks<std::chrono::microseconds>(WRITE_STALL_THRESHOLD))) {
+            ++m_stats.write_stalls;
+        }
+        return elapsed;
+    }
+
+    void RecordProof(uint64_t elapsed, bool success) const
+    {
+        ++m_stats.proof_calls;
+        if (!success) ++m_stats.proof_failures;
+        m_stats.proof_total_us += elapsed;
+        m_stats.proof_max_us = std::max(m_stats.proof_max_us, elapsed);
+        const auto bucket{std::ranges::lower_bound(PROOF_LATENCY_BUCKETS_US, elapsed)};
+        ++m_proof_histogram[static_cast<size_t>(bucket - PROOF_LATENCY_BUCKETS_US.begin())];
+    }
+
+    uint64_t ProofPercentile(uint64_t percentile) const
+    {
+        if (m_stats.proof_calls == 0) return 0;
+        const uint64_t target{(m_stats.proof_calls * percentile + 99) / 100};
+        uint64_t seen{0};
+        for (size_t i{0}; i < m_proof_histogram.size(); ++i) {
+            seen += m_proof_histogram[i];
+            if (seen < target) continue;
+            return i < PROOF_LATENCY_BUCKETS_US.size() ?
+                PROOF_LATENCY_BUCKETS_US[i] : m_stats.proof_max_us;
+        }
+        return m_stats.proof_max_us;
+    }
+
+    uint64_t DiskUsage() const
+    {
+        if (m_memory) return 0;
+        uint64_t bytes{0};
+        std::error_code error;
+        for (auto it{fs::recursive_directory_iterator(m_path, error)};
+             !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+            if (!it->is_regular_file(error) || error) continue;
+            const uintmax_t file_size{it->file_size(error)};
+            if (error) break;
+            bytes += file_size;
+        }
+        return bytes;
+    }
+
+    void AddLevelDBStats(ForestStoreStats& stats) const
+    {
+        const auto property{m_db->GetProperty("leveldb.stats")};
+        if (!property) return;
+        std::istringstream lines{*property};
+        std::string line;
+        while (std::getline(lines, line)) {
+            std::istringstream values{line};
+            int level{0};
+            uint64_t files{0};
+            double size_mb{0};
+            double time_seconds{0};
+            double read_mb{0};
+            double write_mb{0};
+            if (!(values >> level >> files >> size_mb >> time_seconds >> read_mb >> write_mb)) {
+                continue;
+            }
+            stats.leveldb_files += files;
+            stats.leveldb_table_bytes += static_cast<uint64_t>(std::llround(size_mb * 1_MiB));
+            stats.compaction_total_us +=
+                static_cast<uint64_t>(std::llround(time_seconds * 1'000'000));
+            stats.compaction_read_bytes += static_cast<uint64_t>(std::llround(read_mb * 1_MiB));
+            stats.compaction_write_bytes += static_cast<uint64_t>(std::llround(write_mb * 1_MiB));
+        }
+    }
 
     void CacheNode(uint64_t id, const NodeRecord& record) const
     {
@@ -347,6 +447,7 @@ private:
             const uint64_t expired{m_node_lru.back()};
             m_node_lru.pop_back();
             m_node_cache.erase(expired);
+            ++m_stats.cache_evictions;
         }
         m_node_lru.push_front(id);
         m_node_cache.emplace(id, CacheEntry{record, m_node_lru.begin()});
@@ -364,9 +465,12 @@ private:
     {
         if (id == 0) return std::nullopt;
         if (const auto found{m_node_cache.find(id)}; found != m_node_cache.end()) {
+            ++m_stats.cache_hits;
             m_node_lru.splice(m_node_lru.begin(), m_node_lru, found->second.position);
             return found->second.record;
         }
+        ++m_stats.cache_misses;
+        ++m_stats.node_db_reads;
         NodeRecord record;
         if (!m_db->Read(NodeKey(id), record)) return std::nullopt;
         CacheNode(id, record);
@@ -375,6 +479,7 @@ private:
 
     std::optional<uint64_t> ReadLeaf(const kernel::utreexo::Hash& hash) const
     {
+        ++m_stats.leaf_db_reads;
         uint64_t id{0};
         if (!m_db->Read(LeafKey(hash), id) || id == 0) return std::nullopt;
         return id;
@@ -662,7 +767,9 @@ private:
             batch.Write(UndoKey(block_hash), undo);
             batch.Write(DB_METADATA, m_metadata);
             batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
-            m_base.m_db->WriteBatch(batch, /*fSync=*/false);
+            m_base.WriteBatchTimed(batch, /*sync=*/false);
+            m_base.m_stats.node_writes += m_nodes.size();
+            m_base.m_stats.leaf_writes += m_leaves.size();
 
             m_base.SetMetadata(m_metadata);
             for (const auto& [id, record] : m_nodes) {
@@ -674,7 +781,9 @@ private:
 
 public:
     Impl(const fs::path& path, size_t cache_size, bool memory, bool wipe, size_t undo_retention)
-        : m_db{std::make_unique<CDBWrapper>(DBParams{
+        : m_path{path},
+          m_memory{memory},
+          m_db{std::make_unique<CDBWrapper>(DBParams{
               .path = path,
               .cache_bytes = cache_size / 2,
               .memory_only = memory,
@@ -698,7 +807,7 @@ public:
                 CDBBatch batch(*m_db);
                 batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
                 batch.Write(DB_METADATA, MetadataRecord{});
-                m_db->WriteBatch(batch, /*fSync=*/true);
+                WriteBatchTimed(batch, /*sync=*/true);
                 SetMetadata({});
                 m_node_cache.clear();
                 m_node_lru.clear();
@@ -758,11 +867,15 @@ public:
     util::Expected<kernel::utreexo::Proof, ForestError> Prove(
         std::span<const kernel::utreexo::Hash> leaves) const
     {
+        const auto start{SteadyClock::now()};
         try {
-            return ProveFromDisk(leaves, m_metadata,
+            auto proof{ProveFromDisk(leaves, m_metadata,
                 [&](uint64_t id) { return ReadNode(id); },
-                [&](const kernel::utreexo::Hash& hash) { return ReadLeaf(hash); });
+                [&](const kernel::utreexo::Hash& hash) { return ReadLeaf(hash); })};
+            RecordProof(ElapsedMicros(start), proof.has_value());
+            return proof;
         } catch (const std::exception&) {
+            RecordProof(ElapsedMicros(start), /*success=*/false);
             return util::Unexpected{ForestError::MISSING_NODE};
         }
     }
@@ -773,6 +886,7 @@ public:
         std::span<const kernel::utreexo::Hash> deletions,
         std::span<const kernel::utreexo::Hash> additions)
     {
+        const auto apply_start{SteadyClock::now()};
         if (height != m_metadata.height + 1 || block_hash.IsNull()) {
             return util::Unexpected{std::string{"unexpected Forest append height or null block hash"}};
         }
@@ -783,12 +897,21 @@ public:
         }
         try {
             WorkingState working{*this};
+            const auto modify_start{SteadyClock::now()};
             const auto modified{working.Modify(deletions, additions)};
+            const uint64_t modify_us{ElapsedMicros(modify_start)};
+            ++m_stats.modify_calls;
+            m_stats.modify_total_us += modify_us;
+            m_stats.modify_max_us = std::max(m_stats.modify_max_us, modify_us);
             if (!modified) {
                 return util::Unexpected{std::string{"cannot modify Forest: "} +
                     std::string{ForestErrorString(modified.error())}};
             }
             working.Commit(block_hash, height);
+            const uint64_t apply_us{ElapsedMicros(apply_start)};
+            ++m_stats.apply_calls;
+            m_stats.apply_total_us += apply_us;
+            m_stats.apply_max_us = std::max(m_stats.apply_max_us, apply_us);
             return *proof;
         } catch (const std::exception& e) {
             const auto loaded{Load()};
@@ -833,7 +956,9 @@ public:
             }
             batch.Write(DB_METADATA, undo.previous);
             batch.Erase(UndoKey(expected_block_hash));
-            m_db->WriteBatch(batch, /*fSync=*/false);
+            WriteBatchTimed(batch, /*sync=*/false);
+            m_stats.node_writes += undo.nodes.size();
+            m_stats.leaf_writes += undo.leaves.size();
             m_node_cache.clear();
             m_node_lru.clear();
             SetMetadata(std::move(undo.previous));
@@ -888,7 +1013,7 @@ public:
             m_metadata.undo_hashes.erase(
                 m_metadata.undo_hashes.begin(), m_metadata.undo_hashes.begin() + erase_count);
             batch.Write(DB_METADATA, m_metadata);
-            m_db->WriteBatch(batch, /*fSync=*/false);
+            WriteBatchTimed(batch, /*sync=*/false);
             return {};
         } catch (const std::exception& e) {
             const auto loaded{Load()};
@@ -906,6 +1031,16 @@ public:
     size_t UndoCount() const { return m_metadata.undo_hashes.size(); }
     size_t CachedNodeCount() const { return m_node_cache.size(); }
     size_t NodeCacheCapacity() const { return m_node_cache_capacity; }
+    ForestStoreStats GetStats() const
+    {
+        ForestStoreStats stats{m_stats};
+        stats.proof_p50_us = ProofPercentile(50);
+        stats.proof_p95_us = ProofPercentile(95);
+        stats.disk_bytes = DiskUsage();
+        stats.db_memory_bytes = m_db->DynamicMemoryUsage();
+        AddLevelDBStats(stats);
+        return stats;
+    }
 };
 
 ForestStore::ForestStore(const fs::path& path, size_t cache_size, bool memory, bool wipe,
@@ -926,6 +1061,7 @@ uint64_t ForestStore::LeafCount() const { return m_impl->LeafCount(); }
 size_t ForestStore::UndoCount() const { return m_impl->UndoCount(); }
 size_t ForestStore::CachedNodeCount() const { return m_impl->CachedNodeCount(); }
 size_t ForestStore::NodeCacheCapacity() const { return m_impl->NodeCacheCapacity(); }
+ForestStoreStats ForestStore::GetStats() const { return m_impl->GetStats(); }
 
 util::Expected<kernel::utreexo::Proof, ForestError> ForestStore::Prove(
     std::span<const kernel::utreexo::Hash> leaves) const

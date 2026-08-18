@@ -17,6 +17,7 @@
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <util/expected.h>
+#include <util/time.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +71,26 @@ struct UtreexoStorageInfo {
     size_t cached_nodes{0};
     size_t cache_capacity{0};
     size_t retained_undo{0};
+    node::utreexo::ForestStoreStats stats;
+};
+
+struct UtreexoPerformanceInfo {
+    uint64_t blocks_processed{0};
+    uint64_t additions_processed{0};
+    uint64_t deletions_processed{0};
+    double uptime_seconds{0};
+    double blocks_per_second{0};
+    double additions_per_second{0};
+    double deletions_per_second{0};
+    double db_growth_bytes_per_second{0};
+    double average_block_ms{0};
+    double average_delta_ms{0};
+    double average_index_write_ms{0};
+    uint64_t max_block_us{0};
+    uint64_t max_delta_us{0};
+    uint64_t max_index_write_us{0};
+    int target_height{-1};
+    int64_t eta_seconds{-1};
 };
 
 /**
@@ -86,12 +107,37 @@ private:
     const std::optional<kernel::utreexo::Checkpoint> m_checkpoint;
     mutable Mutex m_mutex;
     bool m_checkpoint_verified GUARDED_BY(m_mutex){false};
+    SteadyClock::time_point m_stats_started GUARDED_BY(m_mutex);
+    SteadyClock::time_point m_window_started GUARDED_BY(m_mutex);
+    uint64_t m_blocks_processed GUARDED_BY(m_mutex){0};
+    uint64_t m_additions_processed GUARDED_BY(m_mutex){0};
+    uint64_t m_deletions_processed GUARDED_BY(m_mutex){0};
+    uint64_t m_block_total_us GUARDED_BY(m_mutex){0};
+    uint64_t m_delta_total_us GUARDED_BY(m_mutex){0};
+    uint64_t m_index_write_total_us GUARDED_BY(m_mutex){0};
+    uint64_t m_block_max_us GUARDED_BY(m_mutex){0};
+    uint64_t m_delta_max_us GUARDED_BY(m_mutex){0};
+    uint64_t m_index_write_max_us GUARDED_BY(m_mutex){0};
+    uint64_t m_window_blocks GUARDED_BY(m_mutex){0};
+    uint64_t m_window_additions GUARDED_BY(m_mutex){0};
+    uint64_t m_window_deletions GUARDED_BY(m_mutex){0};
+    uint64_t m_window_block_us GUARDED_BY(m_mutex){0};
+    uint64_t m_window_delta_us GUARDED_BY(m_mutex){0};
+    uint64_t m_window_index_write_us GUARDED_BY(m_mutex){0};
+    double m_last_blocks_per_second GUARDED_BY(m_mutex){0};
+    double m_last_additions_per_second GUARDED_BY(m_mutex){0};
+    double m_last_deletions_per_second GUARDED_BY(m_mutex){0};
+    double m_last_db_growth_bytes_per_second GUARDED_BY(m_mutex){0};
+    uint64_t m_last_db_bytes GUARDED_BY(m_mutex){0};
+    node::utreexo::ForestStoreStats m_last_forest_stats GUARDED_BY(m_mutex);
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
     bool PruneRecoveryRecords(CDBBatch& batch, const uint256& committed_hash,
                               int committed_height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void ResetPerformance() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void MaybeLogPerformance(int height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool AllowPrune() const override { return true; }
 
 protected:
@@ -116,6 +162,7 @@ public:
     std::optional<uint256> GetCurrentBlockHash() const;
     std::optional<UtreexoState> GetCurrentState() const;
     UtreexoStorageInfo GetStorageInfo() const;
+    UtreexoPerformanceInfo GetPerformanceInfo() const;
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;
     std::optional<UtreexoBlockProof> LookUpProof(const CBlockIndex& block_index) const;
     util::Expected<UtreexoTxProof, std::string> ProveTransaction(const CTransaction& tx) const;

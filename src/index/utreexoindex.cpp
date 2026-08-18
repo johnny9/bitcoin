@@ -22,9 +22,12 @@
 #include <uint256.h>
 #include <util/fs.h>
 #include <util/log.h>
+#include <util/time.h>
 #include <txmempool.h>
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -45,6 +48,18 @@ constexpr uint32_t INDEX_FORMAT{2};
 // Keep a second public retention window so every advertised proof remains
 // available across any reorg Core guarantees to retain block data for.
 constexpr size_t PROOF_STORAGE_WINDOW{UTREEXO_PROOF_RETENTION * 2};
+constexpr auto PERFORMANCE_LOG_INTERVAL{30s};
+
+uint64_t ElapsedMicros(SteadyClock::time_point start)
+{
+    return static_cast<uint64_t>(std::max<int64_t>(
+        0, Ticks<std::chrono::microseconds>(SteadyClock::now() - start)));
+}
+
+uint64_t CounterDelta(uint64_t current, uint64_t previous)
+{
+    return current >= previous ? current - previous : 0;
+}
 
 struct StumpRecord {
     uint64_t num_leaves{0};
@@ -331,6 +346,101 @@ bool UtreexoIndex::PruneRecoveryRecords(
     return true;
 }
 
+void UtreexoIndex::ResetPerformance()
+{
+    const auto now{SteadyClock::now()};
+    m_stats_started = now;
+    m_window_started = now;
+    m_blocks_processed = 0;
+    m_additions_processed = 0;
+    m_deletions_processed = 0;
+    m_block_total_us = 0;
+    m_delta_total_us = 0;
+    m_index_write_total_us = 0;
+    m_block_max_us = 0;
+    m_delta_max_us = 0;
+    m_index_write_max_us = 0;
+    m_window_blocks = 0;
+    m_window_additions = 0;
+    m_window_deletions = 0;
+    m_window_block_us = 0;
+    m_window_delta_us = 0;
+    m_window_index_write_us = 0;
+    m_last_blocks_per_second = 0;
+    m_last_additions_per_second = 0;
+    m_last_deletions_per_second = 0;
+    m_last_db_growth_bytes_per_second = 0;
+    m_last_forest_stats = m_forest->GetStats();
+    m_last_db_bytes = m_last_forest_stats.disk_bytes;
+}
+
+void UtreexoIndex::MaybeLogPerformance(int height)
+{
+    const auto now{SteadyClock::now()};
+    const double seconds{Ticks<SecondsDouble>(now - m_window_started)};
+    const int target_height{m_chain->getHeight().value_or(height)};
+    const bool caught_up{height >= target_height && m_window_blocks > 1};
+    if (seconds < Ticks<SecondsDouble>(PERFORMANCE_LOG_INTERVAL) && !caught_up) return;
+    if (seconds <= 0 || m_window_blocks == 0) return;
+
+    const node::utreexo::ForestStoreStats forest{m_forest->GetStats()};
+    m_last_blocks_per_second = m_window_blocks / seconds;
+    m_last_additions_per_second = m_window_additions / seconds;
+    m_last_deletions_per_second = m_window_deletions / seconds;
+    m_last_db_growth_bytes_per_second =
+        (static_cast<double>(forest.disk_bytes) - static_cast<double>(m_last_db_bytes)) / seconds;
+
+    const uint64_t cache_hits{CounterDelta(forest.cache_hits, m_last_forest_stats.cache_hits)};
+    const uint64_t cache_misses{CounterDelta(forest.cache_misses, m_last_forest_stats.cache_misses)};
+    const uint64_t cache_lookups{cache_hits + cache_misses};
+    const double cache_hit_percent{cache_lookups == 0 ? 0 :
+        100.0 * static_cast<double>(cache_hits) / cache_lookups};
+    const uint64_t node_reads{CounterDelta(forest.node_db_reads, m_last_forest_stats.node_db_reads)};
+    const uint64_t leaf_reads{CounterDelta(forest.leaf_db_reads, m_last_forest_stats.leaf_db_reads)};
+    const uint64_t node_writes{CounterDelta(forest.node_writes, m_last_forest_stats.node_writes)};
+    const uint64_t leaf_writes{CounterDelta(forest.leaf_writes, m_last_forest_stats.leaf_writes)};
+    const uint64_t apply_calls{CounterDelta(forest.apply_calls, m_last_forest_stats.apply_calls)};
+    const uint64_t apply_us{CounterDelta(forest.apply_total_us, m_last_forest_stats.apply_total_us)};
+    const uint64_t db_writes{CounterDelta(forest.write_batches, m_last_forest_stats.write_batches)};
+    const uint64_t db_write_us{CounterDelta(
+        forest.db_write_total_us, m_last_forest_stats.db_write_total_us)};
+    const uint64_t compaction_us{CounterDelta(
+        forest.compaction_total_us, m_last_forest_stats.compaction_total_us)};
+    const uint64_t write_stalls{CounterDelta(forest.write_stalls, m_last_forest_stats.write_stalls)};
+    const double progress{target_height < 0 ? 0 :
+        100.0 * static_cast<double>(height + 1) / static_cast<double>(target_height + 1)};
+    const double eta_seconds{m_last_blocks_per_second > 0 && target_height > height ?
+        static_cast<double>(target_height - height) / m_last_blocks_per_second : 0};
+
+    LogInfo("Utreexo performance: height=%d/%d progress=%.2f%% rate=%.2f blocks/s "
+            "eta=%.1f min add=%.1f/s del=%.1f/s block=%.2f ms delta=%.2f ms "
+            "forest=%.2f ms forestdb=%.2f ms indexdb=%.2f ms proof_p95=%.2f ms "
+            "cache=%.1f%% (%u/%u) reads=%u/%u writes=%u/%u disk=%.2f GiB "
+            "growth=%.2f MiB/s compaction=%.2f s stalls=%u\n",
+            height, target_height, progress, m_last_blocks_per_second, eta_seconds / 60,
+            m_last_additions_per_second, m_last_deletions_per_second,
+            static_cast<double>(m_window_block_us) / m_window_blocks / 1'000,
+            static_cast<double>(m_window_delta_us) / m_window_blocks / 1'000,
+            apply_calls == 0 ? 0 : static_cast<double>(apply_us) / apply_calls / 1'000,
+            db_writes == 0 ? 0 : static_cast<double>(db_write_us) / db_writes / 1'000,
+            static_cast<double>(m_window_index_write_us) / m_window_blocks / 1'000,
+            static_cast<double>(forest.proof_p95_us) / 1'000,
+            cache_hit_percent, cache_hits, cache_lookups, node_reads, leaf_reads,
+            node_writes, leaf_writes, static_cast<double>(forest.disk_bytes) / (1ULL << 30),
+            m_last_db_growth_bytes_per_second / (1ULL << 20),
+            static_cast<double>(compaction_us) / 1'000'000, write_stalls);
+
+    m_window_started = now;
+    m_window_blocks = 0;
+    m_window_additions = 0;
+    m_window_deletions = 0;
+    m_window_block_us = 0;
+    m_window_delta_us = 0;
+    m_window_index_write_us = 0;
+    m_last_forest_stats = forest;
+    m_last_db_bytes = forest.disk_bytes;
+}
+
 bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
 {
     LOCK(m_mutex);
@@ -370,12 +480,14 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         if (!PruneRecoveryRecords(batch, block->hash, block->height)) return false;
         m_db->WriteBatch(batch);
     }
+    ResetPerformance();
     return true;
 }
 
 bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 {
     LOCK(m_mutex);
+    const auto append_start{SteadyClock::now()};
     assert(block.data);
     assert(block.undo_data);
 
@@ -411,8 +523,10 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         return hash;
     };
 
+    const auto delta_start{SteadyClock::now()};
     const auto delta{node::utreexo::ComputeBlockDelta(
         *block.data, *block.undo_data, block.height, block.hash, block_hash_at_height)};
+    const uint64_t delta_us{ElapsedMicros(delta_start)};
     if (!delta) {
         LogError("Cannot derive %s block delta at height %d: %s", GetName(), block.height,
                  node::utreexo::BlockDeltaErrorString(delta.error()));
@@ -449,8 +563,6 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         }
     }
 
-    m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
-    m_db->Write(DeltaKey(block.hash), delta_record);
     ProofRecord proof_record{
         .height = block.height,
         .targets = applied->targets,
@@ -459,7 +571,30 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     };
     proof_record.leaves.reserve(delta->deletions.size());
     for (const auto& leaf : delta->deletions) proof_record.leaves.push_back(ToRecord(leaf));
+
+    const auto index_write_start{SteadyClock::now()};
+    m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
+    m_db->Write(DeltaKey(block.hash), delta_record);
     m_db->Write(ProofKey(block.hash), proof_record);
+    const uint64_t index_write_us{ElapsedMicros(index_write_start)};
+    const uint64_t block_us{ElapsedMicros(append_start)};
+
+    ++m_blocks_processed;
+    m_additions_processed += delta_record.additions.size();
+    m_deletions_processed += delta_record.deletions.size();
+    m_block_total_us += block_us;
+    m_delta_total_us += delta_us;
+    m_index_write_total_us += index_write_us;
+    m_block_max_us = std::max(m_block_max_us, block_us);
+    m_delta_max_us = std::max(m_delta_max_us, delta_us);
+    m_index_write_max_us = std::max(m_index_write_max_us, index_write_us);
+    ++m_window_blocks;
+    m_window_additions += delta_record.additions.size();
+    m_window_deletions += delta_record.deletions.size();
+    m_window_block_us += block_us;
+    m_window_delta_us += delta_us;
+    m_window_index_write_us += index_write_us;
+    MaybeLogPerformance(block.height);
 
     return true;
 }
@@ -497,6 +632,15 @@ bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
                  rewound.error());
         return false;
     }
+    m_window_started = SteadyClock::now();
+    m_window_blocks = 0;
+    m_window_additions = 0;
+    m_window_deletions = 0;
+    m_window_block_us = 0;
+    m_window_delta_us = 0;
+    m_window_index_write_us = 0;
+    m_last_forest_stats = m_forest->GetStats();
+    m_last_db_bytes = m_last_forest_stats.disk_bytes;
     if (block.height == 0) {
         m_checkpoint_verified = !m_checkpoint;
         return m_forest->GetHeight() == -1 && m_forest->GetBlockHash().IsNull();
@@ -545,6 +689,43 @@ UtreexoStorageInfo UtreexoIndex::GetStorageInfo() const
         .cached_nodes = m_forest->CachedNodeCount(),
         .cache_capacity = m_forest->NodeCacheCapacity(),
         .retained_undo = m_forest->UndoCount(),
+        .stats = m_forest->GetStats(),
+    };
+}
+
+UtreexoPerformanceInfo UtreexoIndex::GetPerformanceInfo() const
+{
+    LOCK(m_mutex);
+    const double uptime{std::max(0.0, Ticks<SecondsDouble>(SteadyClock::now() - m_stats_started))};
+    const double lifetime_rate{uptime > 0 ? m_blocks_processed / uptime : 0};
+    const double blocks_per_second{m_last_blocks_per_second > 0 ?
+        m_last_blocks_per_second : lifetime_rate};
+    const int height{m_forest->GetHeight()};
+    const int target_height{m_chain->getHeight().value_or(height)};
+    const int64_t eta_seconds{blocks_per_second > 0 && target_height > height ?
+        static_cast<int64_t>(std::ceil((target_height - height) / blocks_per_second)) : 0};
+    return UtreexoPerformanceInfo{
+        .blocks_processed = m_blocks_processed,
+        .additions_processed = m_additions_processed,
+        .deletions_processed = m_deletions_processed,
+        .uptime_seconds = uptime,
+        .blocks_per_second = blocks_per_second,
+        .additions_per_second = m_last_additions_per_second > 0 ?
+            m_last_additions_per_second : (uptime > 0 ? m_additions_processed / uptime : 0),
+        .deletions_per_second = m_last_deletions_per_second > 0 ?
+            m_last_deletions_per_second : (uptime > 0 ? m_deletions_processed / uptime : 0),
+        .db_growth_bytes_per_second = m_last_db_growth_bytes_per_second,
+        .average_block_ms = m_blocks_processed == 0 ? 0 :
+            static_cast<double>(m_block_total_us) / m_blocks_processed / 1'000,
+        .average_delta_ms = m_blocks_processed == 0 ? 0 :
+            static_cast<double>(m_delta_total_us) / m_blocks_processed / 1'000,
+        .average_index_write_ms = m_blocks_processed == 0 ? 0 :
+            static_cast<double>(m_index_write_total_us) / m_blocks_processed / 1'000,
+        .max_block_us = m_block_max_us,
+        .max_delta_us = m_delta_max_us,
+        .max_index_write_us = m_index_write_max_us,
+        .target_height = target_height,
+        .eta_seconds = eta_seconds,
     };
 }
 

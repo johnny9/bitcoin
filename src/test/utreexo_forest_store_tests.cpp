@@ -350,6 +350,22 @@ BOOST_FIXTURE_TEST_CASE(bounded_cache_randomized_differential, BasicTestingSetup
 
     BOOST_CHECK_GT(store->NodeCount(), store->CachedNodeCount());
     BOOST_CHECK_LE(store->CachedNodeCount(), 2U);
+    const node::utreexo::ForestStoreStats stats{store->GetStats()};
+    BOOST_CHECK_GT(stats.apply_calls, 0U);
+    BOOST_CHECK_EQUAL(stats.modify_calls, stats.apply_calls);
+    BOOST_CHECK_GT(stats.proof_calls, stats.apply_calls);
+    BOOST_CHECK_EQUAL(stats.proof_failures, 0U);
+    BOOST_CHECK_GT(stats.cache_hits, 0U);
+    BOOST_CHECK_GT(stats.cache_misses, 0U);
+    BOOST_CHECK_GT(stats.cache_evictions, 0U);
+    BOOST_CHECK_GT(stats.node_db_reads, 0U);
+    BOOST_CHECK_GT(stats.leaf_db_reads, 0U);
+    BOOST_CHECK_GT(stats.node_writes, 0U);
+    BOOST_CHECK_GT(stats.leaf_writes, 0U);
+    BOOST_CHECK_EQUAL(stats.write_batches, stats.apply_calls);
+    BOOST_CHECK_GE(stats.proof_p95_us, stats.proof_p50_us);
+    BOOST_CHECK_GT(stats.disk_bytes, 0U);
+    BOOST_CHECK_GT(stats.db_memory_bytes, 0U);
 }
 
 BOOST_FIXTURE_TEST_CASE(corruption_fails_closed, BasicTestingSetup)
@@ -404,6 +420,9 @@ BOOST_FIXTURE_TEST_CASE(corruption_fails_closed, BasicTestingSetup)
     BOOST_REQUIRE(!proof.has_value());
     BOOST_CHECK_EQUAL(static_cast<int>(proof.error()),
                       static_cast<int>(node::utreexo::ForestError::MISSING_NODE));
+    const node::utreexo::ForestStoreStats stats{corrupt_leaf.GetStats()};
+    BOOST_CHECK_EQUAL(stats.proof_calls, 1U);
+    BOOST_CHECK_EQUAL(stats.proof_failures, 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -39,8 +39,9 @@ class UtreexoRPCTest(BitcoinTestFramework):
         wallet = MiniWallet(node)
 
         self.log.info("Build the bridge and inspect current roots")
-        self.generate(wallet, COINBASE_MATURITY + 1)
-        self.wait_for_index()
+        with node.assert_debug_log(expected_msgs=["Utreexo performance:"]):
+            self.generate(wallet, COINBASE_MATURITY + 1)
+            self.wait_for_index()
         info = node.getutreexoinfo()
         assert_equal(info["mode"], "bridge")
         assert node.getnetworkinfo()["subversion"].endswith("(testnode0; utreexo)/")
@@ -52,6 +53,30 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert info["forest"]["nodes"] >= info["forest"]["live_leaves"]
         assert info["forest"]["cached_nodes"] <= info["forest"]["cache_capacity"]
         assert info["forest"]["retained_undo"] <= node.getblockcount() + 1
+        cache = info["forest"]["cache"]
+        assert cache["hits"] > 0
+        assert cache["misses"] > 0
+        assert 0 <= cache["hit_rate"] <= 1
+        io = info["forest"]["io"]
+        assert io["node_reads"] > 0
+        assert io["leaf_reads"] > 0
+        assert io["node_writes"] > 0
+        assert io["leaf_writes"] > 0
+        assert io["write_batches"] > 0
+        latency = info["forest"]["latency_ms"]
+        assert latency["apply_calls"] > 0
+        assert latency["proof_calls"] >= latency["apply_calls"]
+        assert_equal(latency["proof_failures"], 0)
+        assert latency["proof_p95"] >= latency["proof_p50"]
+        assert info["forest"]["database"]["disk_bytes"] > 0
+        performance = info["performance"]
+        assert_equal(performance["target_height"], node.getblockcount())
+        assert performance["blocks_processed"] > 0
+        assert performance["additions_processed"] > 0
+        assert performance["blocks_per_second"] > 0
+        assert_equal(performance["eta_seconds"], 0)
+        assert performance["block_average_ms"] >= performance["delta_average_ms"]
+        assert performance["block_average_ms"] >= performance["index_write_average_ms"]
         roots = node.getutreexoroots(node.getblockcount())
         assert_equal(roots["blockhash"], node.getbestblockhash())
         assert_equal(roots["state"], info["state"])

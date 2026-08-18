@@ -167,7 +167,22 @@ The index follows the validated chainstate, including the background validated c
 AssumeUTXO snapshot is active. Existing Core block and undo files are read locally; Bitcoin blocks
 are not downloaded a second time. Until the mainnet compatibility checkpoint is reached and its
 block hash, `NumLeaves`, and ordered roots match, `serving` remains false. Monitor progress with
-`getindexinfo` and Forest/cache status with `getutreexoinfo`.
+`getindexinfo` and detailed Forest status with `getutreexoinfo`.
+
+While the index is catching up, `debug.log` emits a `Utreexo performance` line every 30 seconds
+and once at the end of a multi-block catch-up. It includes the current and target heights,
+progress, block/addition/deletion rates, ETA, complete-block and delta latency, Forest update and
+database latency, proof p95 latency, LRU hit rate, logical node/leaf I/O, database size and growth,
+LevelDB compaction time, and observed Forest write stalls. A write stall is an atomic Forest batch
+that takes at least 100 milliseconds; it is an observation, not a LevelDB stop-write counter.
+
+`getutreexoinfo` exposes the same measurements in machine-readable form. Its `performance` object
+contains per-process index throughput, ETA, and phase latency. The `forest.cache`, `forest.io`, and
+`forest.latency_ms` objects contain cumulative counters since this Forest store was opened.
+`forest.database` reports current disk and estimated LevelDB memory use plus cumulative compaction
+statistics. Proof p50 and p95 values are bounded-histogram estimates; LevelDB table and compaction
+byte counts inherit the precision of LevelDB's statistics property. These diagnostics do not
+enable additional debug categories and are available in both `roots` and `bridge` modes.
 
 The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
 restart once with `-reindex-utreexo` to wipe only this index and rebuild it from Core's retained

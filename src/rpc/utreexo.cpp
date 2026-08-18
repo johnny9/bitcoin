@@ -98,6 +98,11 @@ UniValue TargetsToJSON(std::span<const uint64_t> targets)
     return result;
 }
 
+double AverageMillis(uint64_t total_us, uint64_t calls)
+{
+    return calls == 0 ? 0 : static_cast<double>(total_us) / calls / 1'000;
+}
+
 UniValue StateToJSON(const UtreexoState& state)
 {
     UniValue result(UniValue::VOBJ);
@@ -224,6 +229,62 @@ RPCMethod getutreexoinfo()
                 {RPCResult::Type::NUM, "cached_nodes", "Forest nodes currently held in memory"},
                 {RPCResult::Type::NUM, "cache_capacity", "Maximum in-memory Forest node count"},
                 {RPCResult::Type::NUM, "retained_undo", "Retained per-block Forest undo records"},
+                {RPCResult::Type::OBJ, "cache", "Cumulative node-cache counters", {
+                    {RPCResult::Type::NUM, "hits", "Node lookups served from the LRU cache"},
+                    {RPCResult::Type::NUM, "misses", "Node lookups requiring a database lookup"},
+                    {RPCResult::Type::NUM, "evictions", "Nodes evicted from the bounded LRU cache"},
+                    {RPCResult::Type::NUM, "hit_rate", "Fraction of cache lookups served from memory"},
+                }},
+                {RPCResult::Type::OBJ, "io", "Cumulative logical Forest database I/O", {
+                    {RPCResult::Type::NUM, "node_reads", "Node records read from the database"},
+                    {RPCResult::Type::NUM, "leaf_reads", "Leaf-position database lookups"},
+                    {RPCResult::Type::NUM, "node_writes", "Node records written or erased"},
+                    {RPCResult::Type::NUM, "leaf_writes", "Leaf-position records written or erased"},
+                    {RPCResult::Type::NUM, "write_batches", "Atomic Forest database batches"},
+                    {RPCResult::Type::NUM, "write_stalls", "Forest batches taking at least 100 milliseconds"},
+                }},
+                {RPCResult::Type::OBJ, "latency_ms", "Cumulative Forest operation latency", {
+                    {RPCResult::Type::NUM, "apply_calls", "Successful complete block Forest updates"},
+                    {RPCResult::Type::NUM, "apply_average", "Average complete block Forest update"},
+                    {RPCResult::Type::NUM, "apply_max", "Maximum complete block Forest update"},
+                    {RPCResult::Type::NUM, "modify_average", "Average in-memory Forest mutation"},
+                    {RPCResult::Type::NUM, "modify_max", "Maximum in-memory Forest mutation"},
+                    {RPCResult::Type::NUM, "proof_calls", "Proof construction attempts"},
+                    {RPCResult::Type::NUM, "proof_failures", "Failed proof construction attempts"},
+                    {RPCResult::Type::NUM, "proof_average", "Average proof construction"},
+                    {RPCResult::Type::NUM, "proof_p50", "Approximate median proof construction"},
+                    {RPCResult::Type::NUM, "proof_p95", "Approximate 95th percentile proof construction"},
+                    {RPCResult::Type::NUM, "proof_max", "Maximum proof construction"},
+                    {RPCResult::Type::NUM, "db_write_average", "Average atomic Forest database batch"},
+                    {RPCResult::Type::NUM, "db_write_max", "Maximum atomic Forest database batch"},
+                }},
+                {RPCResult::Type::OBJ, "database", "Forest LevelDB resource and compaction status", {
+                    {RPCResult::Type::NUM, "disk_bytes", "Current Forest database files on disk"},
+                    {RPCResult::Type::NUM, "memory_bytes", "Estimated LevelDB dynamic memory usage"},
+                    {RPCResult::Type::NUM, "table_files", "Current LevelDB table-file count"},
+                    {RPCResult::Type::NUM, "table_bytes", "Approximate bytes in LevelDB tables"},
+                    {RPCResult::Type::NUM, "compaction_seconds", "Cumulative LevelDB compaction time"},
+                    {RPCResult::Type::NUM, "compaction_read_bytes", "Approximate cumulative compaction bytes read"},
+                    {RPCResult::Type::NUM, "compaction_write_bytes", "Approximate cumulative compaction bytes written"},
+                }},
+            }},
+            {RPCResult::Type::OBJ, "performance", "Index work measured since this process initialized it", {
+                {RPCResult::Type::NUM, "uptime_seconds", "Measurement interval"},
+                {RPCResult::Type::NUM, "target_height", "Current validated-chain target height"},
+                {RPCResult::Type::NUM, "blocks_processed", "Blocks appended during this process"},
+                {RPCResult::Type::NUM, "additions_processed", "Accumulator additions processed"},
+                {RPCResult::Type::NUM, "deletions_processed", "Accumulator deletions processed"},
+                {RPCResult::Type::NUM, "blocks_per_second", "Recent or lifetime block rate"},
+                {RPCResult::Type::NUM, "additions_per_second", "Recent or lifetime addition rate"},
+                {RPCResult::Type::NUM, "deletions_per_second", "Recent or lifetime deletion rate"},
+                {RPCResult::Type::NUM, "eta_seconds", "Estimated time to the current target"},
+                {RPCResult::Type::NUM, "db_growth_bytes_per_second", "Most recently measured Forest database growth"},
+                {RPCResult::Type::NUM, "block_average_ms", "Average complete index block processing time"},
+                {RPCResult::Type::NUM, "block_max_ms", "Maximum complete index block processing time"},
+                {RPCResult::Type::NUM, "delta_average_ms", "Average block-delta derivation time"},
+                {RPCResult::Type::NUM, "delta_max_ms", "Maximum block-delta derivation time"},
+                {RPCResult::Type::NUM, "index_write_average_ms", "Average per-block index database write time"},
+                {RPCResult::Type::NUM, "index_write_max_ms", "Maximum per-block index database write time"},
             }},
             {RPCResult::Type::BOOL, "checkpoint_required", "Whether this network has a pinned compatibility checkpoint"},
             {RPCResult::Type::BOOL, "checkpoint_verified", "Whether the indexed state passed the compatibility checkpoint"},
@@ -244,6 +305,8 @@ RPCMethod getutreexoinfo()
             const auto& checkpoint{index.GetCheckpoint()};
             const bool checkpoint_verified{index.IsCheckpointVerified()};
             const UtreexoStorageInfo storage{index.GetStorageInfo()};
+            const UtreexoPerformanceInfo performance{index.GetPerformanceInfo()};
+            const node::utreexo::ForestStoreStats& stats{storage.stats};
 
             UniValue result(UniValue::VOBJ);
             result.pushKV("mode", index.IsBridge() ? "bridge" : "roots");
@@ -258,7 +321,71 @@ RPCMethod getutreexoinfo()
             forest.pushKV("cached_nodes", storage.cached_nodes);
             forest.pushKV("cache_capacity", storage.cache_capacity);
             forest.pushKV("retained_undo", storage.retained_undo);
+
+            UniValue cache(UniValue::VOBJ);
+            cache.pushKV("hits", stats.cache_hits);
+            cache.pushKV("misses", stats.cache_misses);
+            cache.pushKV("evictions", stats.cache_evictions);
+            const uint64_t cache_lookups{stats.cache_hits + stats.cache_misses};
+            cache.pushKV("hit_rate", cache_lookups == 0 ? 0 :
+                static_cast<double>(stats.cache_hits) / cache_lookups);
+            forest.pushKV("cache", std::move(cache));
+
+            UniValue io(UniValue::VOBJ);
+            io.pushKV("node_reads", stats.node_db_reads);
+            io.pushKV("leaf_reads", stats.leaf_db_reads);
+            io.pushKV("node_writes", stats.node_writes);
+            io.pushKV("leaf_writes", stats.leaf_writes);
+            io.pushKV("write_batches", stats.write_batches);
+            io.pushKV("write_stalls", stats.write_stalls);
+            forest.pushKV("io", std::move(io));
+
+            UniValue latency(UniValue::VOBJ);
+            latency.pushKV("apply_calls", stats.apply_calls);
+            latency.pushKV("apply_average", AverageMillis(stats.apply_total_us, stats.apply_calls));
+            latency.pushKV("apply_max", static_cast<double>(stats.apply_max_us) / 1'000);
+            latency.pushKV("modify_average", AverageMillis(stats.modify_total_us, stats.modify_calls));
+            latency.pushKV("modify_max", static_cast<double>(stats.modify_max_us) / 1'000);
+            latency.pushKV("proof_calls", stats.proof_calls);
+            latency.pushKV("proof_failures", stats.proof_failures);
+            latency.pushKV("proof_average", AverageMillis(stats.proof_total_us, stats.proof_calls));
+            latency.pushKV("proof_p50", static_cast<double>(stats.proof_p50_us) / 1'000);
+            latency.pushKV("proof_p95", static_cast<double>(stats.proof_p95_us) / 1'000);
+            latency.pushKV("proof_max", static_cast<double>(stats.proof_max_us) / 1'000);
+            latency.pushKV("db_write_average", AverageMillis(
+                stats.db_write_total_us, stats.write_batches));
+            latency.pushKV("db_write_max", static_cast<double>(stats.db_write_max_us) / 1'000);
+            forest.pushKV("latency_ms", std::move(latency));
+
+            UniValue database(UniValue::VOBJ);
+            database.pushKV("disk_bytes", stats.disk_bytes);
+            database.pushKV("memory_bytes", stats.db_memory_bytes);
+            database.pushKV("table_files", stats.leveldb_files);
+            database.pushKV("table_bytes", stats.leveldb_table_bytes);
+            database.pushKV("compaction_seconds", static_cast<double>(stats.compaction_total_us) / 1'000'000);
+            database.pushKV("compaction_read_bytes", stats.compaction_read_bytes);
+            database.pushKV("compaction_write_bytes", stats.compaction_write_bytes);
+            forest.pushKV("database", std::move(database));
             result.pushKV("forest", std::move(forest));
+
+            UniValue performance_json(UniValue::VOBJ);
+            performance_json.pushKV("uptime_seconds", performance.uptime_seconds);
+            performance_json.pushKV("target_height", performance.target_height);
+            performance_json.pushKV("blocks_processed", performance.blocks_processed);
+            performance_json.pushKV("additions_processed", performance.additions_processed);
+            performance_json.pushKV("deletions_processed", performance.deletions_processed);
+            performance_json.pushKV("blocks_per_second", performance.blocks_per_second);
+            performance_json.pushKV("additions_per_second", performance.additions_per_second);
+            performance_json.pushKV("deletions_per_second", performance.deletions_per_second);
+            performance_json.pushKV("eta_seconds", performance.eta_seconds);
+            performance_json.pushKV("db_growth_bytes_per_second", performance.db_growth_bytes_per_second);
+            performance_json.pushKV("block_average_ms", performance.average_block_ms);
+            performance_json.pushKV("block_max_ms", static_cast<double>(performance.max_block_us) / 1'000);
+            performance_json.pushKV("delta_average_ms", performance.average_delta_ms);
+            performance_json.pushKV("delta_max_ms", static_cast<double>(performance.max_delta_us) / 1'000);
+            performance_json.pushKV("index_write_average_ms", performance.average_index_write_ms);
+            performance_json.pushKV("index_write_max_ms", static_cast<double>(performance.max_index_write_us) / 1'000);
+            result.pushKV("performance", std::move(performance_json));
             result.pushKV("checkpoint_required", checkpoint.has_value());
             result.pushKV("checkpoint_verified", checkpoint_verified);
             if (checkpoint) {
