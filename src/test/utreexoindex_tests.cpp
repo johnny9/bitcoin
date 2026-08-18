@@ -104,6 +104,7 @@ BOOST_FIXTURE_TEST_CASE(bridge_block_proofs, TestChain100Setup)
             chain.push_back(m_node.chainman->ActiveChain()[height]);
         }
     }
+    BOOST_CHECK(index.IsProofReady());
 
     UtreexoState parent;
     for (const CBlockIndex* block : chain) {
@@ -140,6 +141,7 @@ BOOST_FIXTURE_TEST_CASE(archive_block_proofs_survive_restart, TestChain100Setup)
         }
     }
 
+    BOOST_CHECK(index.IsProofReady());
     BOOST_CHECK(index.CanServeArchiveProofs());
     const UtreexoStorageInfo storage{index.GetStorageInfo()};
     BOOST_CHECK_EQUAL(storage.archived_proofs, chain.size());
@@ -179,6 +181,7 @@ BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
     BOOST_CHECK(!index.GetCurrentState());
     BOOST_CHECK(!index.LookUpState(*tip));
     BOOST_CHECK(!index.IsCheckpointVerified());
+    BOOST_CHECK(!index.IsProofReady());
     BOOST_CHECK(!index.CanServeProofs());
     BOOST_CHECK(!index.LookUpProof(*tip));
 
@@ -188,6 +191,7 @@ BOOST_FIXTURE_TEST_CASE(checkpoint_gates_proof_serving, TestChain100Setup)
     BOOST_REQUIRE(index.Init());
     BOOST_CHECK(index.GetStorageInfo().recording);
     BOOST_CHECK(!index.GetCurrentState());
+    BOOST_CHECK(!index.IsProofReady());
     BOOST_CHECK(!index.CanServeProofs());
     index.Stop();
 }

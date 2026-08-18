@@ -6529,7 +6529,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
 
         const bool announce_utreexo_positions{
             (peer.m_their_services & NODE_UTREEXO) && g_utreexo_index &&
-            g_utreexo_index->IsBridge()};
+            g_utreexo_index->IsProofReady()};
         const auto transaction_inventory = [&](const CTransactionRef& tx) {
             std::vector<CInv> inventory;
             if (!announce_utreexo_positions) {

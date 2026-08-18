@@ -20,6 +20,7 @@
 #include <util/expected.h>
 #include <util/time.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -148,6 +149,7 @@ private:
     uint64_t m_last_db_bytes GUARDED_BY(m_mutex){0};
     node::utreexo::ForestStoreStats m_last_forest_stats GUARDED_BY(m_mutex);
     UtreexoProofServiceInfo m_proof_service GUARDED_BY(m_mutex);
+    std::atomic<bool> m_proof_ready{false};
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
     bool PruneRecoveryRecords(CDBBatch& batch, const uint256& committed_hash,
@@ -176,6 +178,8 @@ public:
     bool IsBridge() const { return m_mode == UtreexoMode::BRIDGE || m_mode == UtreexoMode::ARCHIVE; }
     bool IsArchive() const { return m_mode == UtreexoMode::ARCHIVE; }
     bool IsCheckpointVerified() const;
+    /** Lock-free relay hint; exact proof requests still use CanServeProofs(). */
+    bool IsProofReady() const { return m_proof_ready.load(); }
     bool CanServeProofs() const;
     bool CanServeArchiveProofs() const;
     const std::optional<kernel::utreexo::Checkpoint>& GetCheckpoint() const { return m_checkpoint; }

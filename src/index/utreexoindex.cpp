@@ -507,6 +507,7 @@ void UtreexoIndex::MaybeLogPerformance(int height)
 bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
 {
     LOCK(m_mutex);
+    m_proof_ready.store(false);
     uint32_t format;
     const bool have_format{m_db->Read(DB_FORMAT, format)};
     if ((have_format && format != INDEX_FORMAT) || (!have_format && block)) {
@@ -581,12 +582,15 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         m_db->WriteBatch(batch);
     }
     ResetPerformance();
+    m_proof_ready.store(IsBridge() && m_checkpoint_verified && block &&
+        block->height == m_chain->getHeight().value_or(-1));
     return true;
 }
 
 bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 {
     LOCK(m_mutex);
+    m_proof_ready.store(false);
     const auto append_start{SteadyClock::now()};
     assert(block.data);
     assert(block.undo_data);
@@ -754,6 +758,8 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     m_window_delta_us += delta_us;
     m_window_index_write_us += index_write_us;
     MaybeLogPerformance(block.height);
+    m_proof_ready.store(IsBridge() && m_checkpoint_verified &&
+        block.height == m_chain->getHeight().value_or(-1));
 
     return true;
 }
@@ -780,6 +786,7 @@ bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
 {
     LOCK(m_mutex);
+    m_proof_ready.store(false);
     if (m_forest->GetBlockHash() != block.hash) {
         LogError("Cannot remove unexpected %s tip %s", GetName(), block.hash.ToString());
         return false;
@@ -939,6 +946,7 @@ bool UtreexoIndex::IsCheckpointVerified() const
 
 bool UtreexoIndex::CanServeProofs() const
 {
+    if (!m_proof_ready.load()) return false;
     const IndexSummary summary{GetSummary()};
     LOCK(m_mutex);
     return IsBridge() && summary.synced && m_checkpoint_verified &&
