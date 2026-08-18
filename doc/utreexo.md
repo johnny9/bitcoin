@@ -6,7 +6,7 @@ stable P2P capabilities while the referenced BIPs remain drafts.
 
 The initial implementation is based on:
 
-- Utreexo BIPs 181 and 182 at `utreexo/biptreexo` commit
+- Utreexo BIPs 181, 182, and 183 at `utreexo/biptreexo` commit
   `917bdf3d344e69bfe387af5c0d761c93a91bbd95`.
 - Utreexod at commit `079df652d5af63fb7831fa6a0376d252a0f084a4`.
 - Floresta at commit `4056f7ec9d1f3788be26c46996155ec2101e7774`.
@@ -180,10 +180,11 @@ that takes at least 100 milliseconds; it is an observation, not a LevelDB stop-w
 contains per-process index throughput, ETA, and phase latency. The `forest.cache`, `forest.io`, and
 `forest.latency_ms` objects contain cumulative counters since this Forest store was opened.
 `forest.database` reports current disk and estimated LevelDB memory use plus cumulative compaction
-statistics. `proof_service` reports archive P2P request, response, byte, rate-limit, and latency
-counters. Proof p50 and p95 values are bounded-histogram estimates; LevelDB table and compaction
-byte counts inherit the precision of LevelDB's statistics property. These diagnostics do not
-enable additional debug categories and are available in every enabled mode.
+statistics. `proof_service` reports block- and transaction-proof P2P request, response, byte,
+rate-limit, and latency counters. Proof p50 and p95 values are bounded-histogram estimates;
+LevelDB table and compaction byte counts inherit the precision of LevelDB's statistics property.
+These diagnostics do not enable additional debug categories and are available in every enabled
+mode.
 
 The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
 restart once with `-reindex-utreexo` to wipe only this index and rebuild it from Core's retained
@@ -213,7 +214,7 @@ committed deletion leaves. It exposes:
 - `getutreexoroots` for the Stump after an active-chain block;
 - `getutreexoproof` for a retained block proof and full deletion leaves;
 - `getutreexotxproof` for a proof of a raw transaction's confirmed inputs, with unconfirmed
-  inputs explicitly marked; and
+  inputs explicitly marked and the fixed-row position of every sibling hash; and
 - `verifyutreexoproof` for bounded independent proof verification and Stump updates.
 
 Accumulator hashes in these RPCs are hex encoded in serialization order. User-facing block
@@ -246,18 +247,35 @@ the bits describe the configured eventual role; `getuproof` requests are ignored
 is caught up to the validated active-chain tip and the compatibility checkpoint is verified.
 
 The pinned Floresta revision selects block-proof peers using `NODE_UTREEXO`, so interoperable
-archive nodes currently have to advertise both bits. This implementation serves block proofs but
-does not relay proof-carrying transactions. The same Floresta revision has no `utreexotx` decoder
-or proof-aware mempool admission path, so an unmodified client can authenticate transaction inputs
-once they appear in a block, but it cannot authenticate a previously unseen transaction for
-pre-block mempool admission. That requires a coordinated future protocol and Floresta change;
-`getutreexotxproof` remains available as a local RPC in the meantime.
+archive nodes currently have to advertise both bits. Core also implements the pinned utreexod
+proof-carrying transaction producer protocol. For a `NODE_UTREEXO` peer, transaction inventory is
+a normal `MSG_TX` item followed immediately by zero or more `MSG_UTREEXO_PROOF_HASH` items. Each
+inventory hash packs four fixed-row leaf target positions as little-endian `uint64_t` values and
+pads only the final hash with `UINT64_MAX`. Keeping the first item a normal transaction inventory
+allows peers without a proof-carrying transaction decoder to continue normal relay.
+
+A compact peer derives the sibling positions absent from its local Pollard and requests
+`MSG_UTREEXO_TX` or `MSG_WITNESS_UTREEXO_TX`, followed immediately by packed proof-position items.
+The `utreexotx` response uses the exact pinned utreexod order: CompactSize targets, CompactSize
+sibling hashes, a witness transaction whose input indices encode confirmed/unconfirmed status in
+their low bit, and one compact leaf for every confirmed input. Proof hashes are returned in the
+requested-position order. An empty position list means every sibling is already cached and
+therefore returns zero hashes; it is not a request for a full proof. A receiver with no cached
+siblings requests every position reported as `proof_positions` by `getutreexotxproof`.
+
+The pinned Floresta revision still has no `utreexotx` decoder or proof-aware mempool admission
+path. An unmodified client can authenticate transaction inputs once they appear in a proof-backed
+block, but it cannot authenticate a previously unseen transaction for pre-block mempool
+admission. Core's transaction messages are validated against pinned utreexod production code;
+using them for a Floresta mining mempool requires a coordinated Floresta implementation of that
+consumer path.
 
 The interoperable P2P messages are:
 
 - `getuproof`: block hash, field mask, proof-hash bitmap, and leaf bitmap;
 - `uproof`: block hash, selected sibling hashes, CompactSize targets, and compact deletion leaves;
-- BIP324 short message IDs 30 and 29 respectively.
+- `utreexotx`: targets, requested sibling hashes, marked witness transaction, and confirmed leaves;
+- BIP324 short message IDs 30, 29, and 34 respectively.
 
 All request vectors and response counts have explicit bounds, unknown mask bits and trailing bytes
 are rejected, responses larger than the pinned Floresta transport's 5,000,000-byte limit are not
@@ -270,7 +288,8 @@ a real Core-generated RPC proof to Floresta's production chain code, feeds a liv
 through Floresta's production wire decoder, and starts the pinned unmodified `florestad` binary on
 regtest with this Core node as its only peer. The test succeeds only after Floresta validates to
 Core's tip and then validates one additional newly mined spending transaction using Core's block
-proof.
+proof. Passing `--utreexod-checker=<binary>` additionally decodes the live `utreexotx` with pinned
+utreexod production code and independently derives its requested sibling positions.
 
 The service bits and message assignments follow the currently pinned Floresta implementation and
 remain experimental until the Utreexo BIPs stabilize. They must not be interpreted as a permanent
