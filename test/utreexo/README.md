@@ -51,12 +51,16 @@ config. This also compiles the pinned `florestad` binary:
 cmake --build build-utreexo --target bitcoind test_bitcoin
 test/utreexo/floresta_compat.py \
   --floresta-dir /path/to/Floresta \
+  --tmpdir /path/to/disk-backed/test-data \
   --functional-config build-utreexo/test/config.ini
 ```
 
 Without `--floresta-dir`, the script clones the pinned revision into a temporary directory.
 Cargo dependencies and build artifacts require Rust 1.85 or later and are cached under
 `build-utreexo/floresta-compat-target`.
+The real-daemon test can create several gigabytes of temporary database files. If the system
+temporary directory is memory-backed or space-constrained, use `--tmpdir` to place all temporary
+checkouts and functional-test datadirs on a sufficiently large disk-backed filesystem.
 
 The test rejects a dirty or different Floresta revision by default. Pass `--allow-unpinned`
 to check a prospective Floresta change against Core's fixtures.

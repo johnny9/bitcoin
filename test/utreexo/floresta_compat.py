@@ -131,6 +131,11 @@ def main() -> None:
         type=Path,
         help="optional pinned utreexod production decoder used by the P2P functional test",
     )
+    parser.add_argument(
+        "--tmpdir",
+        type=Path,
+        help="parent directory for temporary checkouts and functional-test data",
+    )
     args = parser.parse_args()
 
     repository = Path(__file__).resolve().parents[2]
@@ -147,7 +152,12 @@ def main() -> None:
     if not core_test.is_file():
         raise SystemExit(f"Core test binary not found at {core_test}; build test_bitcoin first")
 
-    with tempfile.TemporaryDirectory(prefix="bitcoin-floresta-compat-") as temp:
+    temp_parent = args.tmpdir.resolve() if args.tmpdir else None
+    if temp_parent:
+        temp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="bitcoin-floresta-compat-", dir=temp_parent
+    ) as temp:
         temp_dir = Path(temp)
         floresta_dir = (
             args.floresta_dir.resolve()
