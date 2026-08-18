@@ -30,6 +30,7 @@ class CBlockIndex;
 class CDBBatch;
 
 inline constexpr const char* DEFAULT_UTREEXO_MODE{"0"};
+inline constexpr const char* UTREEXO_USER_AGENT_COMMENT{"utreexo"};
 inline constexpr size_t UTREEXO_PROOF_RETENTION{288};
 inline constexpr int64_t DEFAULT_UTREEXO_CACHE_MIB{512};
 inline constexpr int64_t MIN_UTREEXO_CACHE_MIB{4};

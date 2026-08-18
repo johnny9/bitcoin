@@ -24,6 +24,7 @@ class UtreexoIndexTest(BitcoinTestFramework):
     def run_test(self):
         node = self.nodes[0]
         wallet = MiniWallet(node)
+        assert node.getnetworkinfo()["subversion"].endswith("(testnode0; utreexo)/")
 
         self.log.info("Build the root index and process a block with a deletion")
         self.generate(wallet, COINBASE_MATURITY + 1)

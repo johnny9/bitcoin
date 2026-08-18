@@ -43,6 +43,7 @@ class UtreexoRPCTest(BitcoinTestFramework):
         self.wait_for_index()
         info = node.getutreexoinfo()
         assert_equal(info["mode"], "bridge")
+        assert node.getnetworkinfo()["subversion"].endswith("(testnode0; utreexo)/")
         assert_equal(info["serving"], True)
         assert_equal(info["checkpoint_required"], False)
         assert_equal(info["checkpoint_verified"], True)

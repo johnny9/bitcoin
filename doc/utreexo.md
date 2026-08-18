@@ -179,6 +179,10 @@ blocks. Do not use that option when the required historical block or undo files 
 serving only after the index has caught up to Core's validated active-chain tip. It does not
 change Core's UTXO set, mempool validation, block validation, or mining behavior.
 
+Both enabled modes append `utreexo` to Core's BIP14 user-agent comments, for example
+`/Satoshi:30.99.0(utreexo)/`. This is informational peer identification only. It does not claim
+a Utreexo service bit or imply support for an experimental proof P2P protocol.
+
 On mainnet and default signet, indexing from genesis must pass the pinned compatibility
 checkpoint before proof serving is enabled. A block-hash, leaf-count, or root mismatch stops the
 index instead of allowing it to serve an incompatible Forest. Startup beyond the checkpoint
