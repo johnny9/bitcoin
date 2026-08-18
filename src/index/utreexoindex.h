@@ -152,6 +152,7 @@ private:
     std::atomic<bool> m_proof_ready{false};
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
+    bool EnsureRecordMode() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool PruneRecoveryRecords(CDBBatch& batch, const uint256& committed_hash,
                               int committed_height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)

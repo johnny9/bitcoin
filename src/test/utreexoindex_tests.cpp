@@ -270,7 +270,7 @@ BOOST_FIXTURE_TEST_CASE(record_mode_checkpoint_transition, TestChain100Setup)
 
 BOOST_FIXTURE_TEST_CASE(record_mode_preserves_existing_forest_progress, TestChain100Setup)
 {
-    const CBlockIndex* transition_tip;
+    CBlockIndex* transition_tip;
     {
         LOCK(cs_main);
         transition_tip = m_node.chainman->ActiveChain().Tip();
@@ -295,10 +295,10 @@ BOOST_FIXTURE_TEST_CASE(record_mode_preserves_existing_forest_progress, TestChai
     for (int i{0}; i < EXTRA_BLOCKS; ++i) {
         CreateAndProcessBlock({}, CScript() << OP_TRUE);
     }
-    std::vector<const CBlockIndex*> chain;
+    std::vector<CBlockIndex*> chain;
     {
         LOCK(cs_main);
-        const CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
+        CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
         for (int height{0}; height <= tip->nHeight; ++height) {
             chain.push_back(m_node.chainman->ActiveChain()[height]);
         }
@@ -330,6 +330,16 @@ BOOST_FIXTURE_TEST_CASE(record_mode_preserves_existing_forest_progress, TestChai
         },
     };
 
+    // Keep the future checkpoint branch available while restoring the active
+    // tip to the exact legacy Forest marker. This lets the upgraded index
+    // become synced before the reorg crosses that marker.
+    {
+        BlockValidationState state;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().InvalidateBlock(
+            state, chain[transition_height + 1]));
+    }
+    BOOST_CHECK(WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()) == transition_tip);
+
     UtreexoIndex upgraded{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
                           /*f_memory=*/false, /*f_wipe=*/false, UtreexoMode::BRIDGE,
                           /*signet_challenge=*/{}, checkpoint};
@@ -347,7 +357,29 @@ BOOST_FIXTURE_TEST_CASE(record_mode_preserves_existing_forest_progress, TestChai
     BOOST_CHECK(upgraded.GetStorageInfo().recording);
     BOOST_REQUIRE(upgraded.LookUpState(*transition_tip));
 
-    upgraded.Sync();
+    // A reorg crossing the exact runtime-upgrade boundary restores a legacy
+    // undo record with no recording flag. The index must immediately re-enter
+    // record mode at the fully hashed parent instead of continuing normally.
+    {
+        BlockValidationState state;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().InvalidateBlock(
+            state, transition_tip));
+    }
+    CreateAndProcessBlock({}, CScript() << OP_TRUE);
+    BOOST_REQUIRE(upgraded.BlockUntilSyncedToCurrentChain());
+    BOOST_CHECK_EQUAL(upgraded.GetSummary().best_block_height, transition_height);
+    BOOST_CHECK(upgraded.GetStorageInfo().recording);
+    {
+        LOCK(cs_main);
+        m_node.chainman->ActiveChainstate().ResetBlockFailureFlags(transition_tip);
+        m_node.chainman->RecalculateBestHeader();
+    }
+    {
+        BlockValidationState state;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().ActivateBestChain(state));
+    }
+    BOOST_REQUIRE(upgraded.BlockUntilSyncedToCurrentChain());
+
     BOOST_CHECK(!upgraded.GetStorageInfo().recording);
     BOOST_CHECK(upgraded.IsCheckpointVerified());
     BOOST_CHECK(upgraded.IsProofReady());

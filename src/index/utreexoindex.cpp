@@ -423,6 +423,21 @@ bool UtreexoIndex::PruneRecoveryRecords(
     return true;
 }
 
+bool UtreexoIndex::EnsureRecordMode()
+{
+    if (m_mode != UtreexoMode::BRIDGE || !m_checkpoint ||
+        m_forest->GetHeight() >= m_checkpoint->height || m_forest->IsRecording()) {
+        return true;
+    }
+    if (const auto started{m_forest->StartRecording()}; !started) {
+        LogError("Cannot start %s Forest record mode: %s", GetName(), started.error());
+        return false;
+    }
+    LogInfo("Utreexo bridge bootstrap is recording topology from height %d until "
+            "checkpoint height %d\n", m_forest->GetHeight(), m_checkpoint->height);
+    return true;
+}
+
 void UtreexoIndex::ResetPerformance()
 {
     const auto now{SteadyClock::now()};
@@ -587,15 +602,7 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
     }
 
     if (!ValidateCheckpoint(block)) return false;
-    if (m_mode == UtreexoMode::BRIDGE && m_checkpoint &&
-        m_forest->GetHeight() < m_checkpoint->height && !m_forest->IsRecording()) {
-        if (const auto started{m_forest->StartRecording()}; !started) {
-            LogError("Cannot start %s Forest record mode: %s", GetName(), started.error());
-            return false;
-        }
-        LogInfo("Utreexo bridge bootstrap is recording topology from height %d until "
-                "checkpoint height %d\n", m_forest->GetHeight(), m_checkpoint->height);
-    }
+    if (!EnsureRecordMode()) return false;
     if (block) {
         if (const auto pruned{m_forest->PruneUndo(block->hash, block->height)}; !pruned) {
             LogError("Cannot prune %s Forest recovery data: %s", GetName(), pruned.error());
@@ -835,6 +842,11 @@ bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
                  rewound.error());
         return false;
     }
+    // Legacy normally hashed blocks have no per-block recording marker. If a
+    // reorg crosses the runtime upgrade boundary, their valid undo restores a
+    // fully hashed Forest and recording=false. Re-enter deferred hashing at
+    // the restored tip instead of silently losing the bootstrap optimization.
+    if (!EnsureRecordMode()) return false;
     m_window_started = SteadyClock::now();
     m_window_blocks = 0;
     m_window_additions = 0;
