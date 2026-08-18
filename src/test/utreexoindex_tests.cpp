@@ -1,0 +1,89 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or https://opensource.org/license/mit-license.php.
+
+#include <chain.h>
+#include <index/utreexoindex.h>
+#include <interfaces/chain.h>
+#include <kernel/utreexo/leaf.h>
+#include <kernel/utreexo/stump.h>
+#include <primitives/block.h>
+#include <script/script.h>
+#include <sync.h>
+#include <test/util/setup_common.h>
+#include <util/byte_units.h>
+#include <util/check.h>
+#include <validation.h>
+
+#include <cstdint>
+#include <vector>
+
+#include <boost/test/unit_test.hpp>
+
+BOOST_AUTO_TEST_SUITE(utreexoindex_tests)
+
+BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
+{
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, /*f_memory=*/true};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+
+    const CBlockIndex* tip;
+    const CBlockIndex* genesis;
+    std::vector<const CBlockIndex*> chain;
+    {
+        LOCK(cs_main);
+        tip = m_node.chainman->ActiveChain().Tip();
+        genesis = m_node.chainman->ActiveChain().Genesis();
+        for (int height{0}; height <= tip->nHeight; ++height) {
+            chain.push_back(m_node.chainman->ActiveChain()[height]);
+        }
+    }
+
+    const auto genesis_state{index.LookUpState(*genesis)};
+    BOOST_REQUIRE(genesis_state);
+    BOOST_CHECK_EQUAL(genesis_state->num_leaves, 0U);
+    BOOST_CHECK(genesis_state->roots.empty());
+
+    kernel::utreexo::Stump expected;
+    for (size_t height{1}; height < chain.size(); ++height) {
+        CBlock block;
+        BOOST_REQUIRE(m_node.chainman->m_blockman.ReadBlock(block, *chain[height]));
+        std::vector<kernel::utreexo::Hash> additions;
+        for (const auto& tx : block.vtx) {
+            for (uint32_t output_index{0}; output_index < tx->vout.size(); ++output_index) {
+                const CTxOut& output{tx->vout[output_index]};
+                if (kernel::utreexo::IsUnspendable(output.scriptPubKey)) continue;
+                additions.push_back(kernel::utreexo::HashLeaf(kernel::utreexo::LeafData{
+                    .block_hash = chain[height]->GetBlockHash(),
+                    .outpoint = COutPoint{tx->GetHash(), output_index},
+                    .height = static_cast<uint32_t>(height),
+                    .is_coinbase = tx->IsCoinBase(),
+                    .amount = static_cast<uint64_t>(output.nValue),
+                    .script_pub_key = output.scriptPubKey,
+                }));
+            }
+        }
+        const auto updated{expected.Update({}, additions, {})};
+        BOOST_REQUIRE(updated.has_value());
+        expected = *updated;
+    }
+
+    const auto tip_state{index.LookUpState(*tip)};
+    BOOST_REQUIRE(tip_state);
+    BOOST_CHECK_EQUAL(tip_state->num_leaves, expected.num_leaves);
+    BOOST_CHECK(tip_state->roots == expected.roots);
+
+    // Commit the locator and Stump atomically, then exercise startup replay of
+    // the immutable block deltas.
+    Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+    m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+    index.Stop();
+    BOOST_REQUIRE(index.Init());
+    const auto restarted_state{index.LookUpState(*tip)};
+    BOOST_REQUIRE(restarted_state);
+    BOOST_CHECK(*restarted_state == *tip_state);
+    index.Stop();
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or https://opensource.org/license/mit-license.php.
+"""Exercise root-only Utreexo index sync, restart, and reorg handling."""
+
+from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal
+from test_framework.wallet import MiniWallet
+
+
+class UtreexoIndexTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.setup_clean_chain = True
+        self.num_nodes = 1
+        self.extra_args = [["-utreexo=roots"]]
+
+    def wait_for_index(self):
+        self.wait_until(lambda: self.nodes[0].getindexinfo()["utreexo"]["synced"])
+        info = self.nodes[0].getindexinfo()["utreexo"]
+        assert_equal(info["best_block_height"], self.nodes[0].getblockcount())
+
+    def run_test(self):
+        node = self.nodes[0]
+        wallet = MiniWallet(node)
+
+        self.log.info("Build the root index and process a block with a deletion")
+        self.generate(wallet, COINBASE_MATURITY + 1)
+        wallet.send_self_transfer(from_node=node)
+        self.generate(wallet, 1)
+        self.wait_for_index()
+
+        self.log.info("Reload the committed Forest from block deltas")
+        self.restart_node(0, ["-utreexo=roots"])
+        self.wait_for_index()
+
+        self.log.info("Rewind the Forest and follow a replacement branch")
+        stale_tip = node.getbestblockhash()
+        stale_time = node.getblockheader(stale_tip)["time"]
+        node.invalidateblock(stale_tip)
+        node.setmocktime(stale_time + 600)
+        self.generate(wallet, 2)
+        self.wait_for_index()
+
+        self.log.info("Verify the reorg state survives another restart")
+        self.restart_node(0, ["-utreexo=roots"])
+        self.wait_for_index()
+
+        self.log.info("Reject bridge mode until proof serving is implemented")
+        self.stop_node(0)
+        node.assert_start_raises_init_error(
+            extra_args=["-utreexo=bridge"],
+            expected_msg="Error: Unknown -utreexo mode 'bridge'. Supported modes are 0 and roots.",
+        )
+
+
+if __name__ == "__main__":
+    UtreexoIndexTest(__file__).main()

@@ -104,10 +104,33 @@ Go serializer. `utreexo_stump.json` records both encodings for the same state. I
 tests compare accumulator semantics, proof positions, roots, and both explicitly named disk
 encodings instead of treating one client's private storage bytes as a wire format.
 
-The root-only implementation does not yet initialize a disk-backed full Forest. It starts from
-the empty Stump and applies deterministic additions/deletions. The later index milestone will
-replay blocks and undo data from genesis (or record mode to an authenticated checkpoint), then
-persist its Forest behind a separate crash-consistent commit marker.
+## Root-only index state
+
+`-utreexo=roots` enables a `BaseIndex` that requests block undo data. For each validated block,
+it reconstructs spent `LeafData` from the transaction outpoint and `CBlockUndo` coin, resolves
+the creating block hash on that block's branch, applies the exclusions above, and updates an
+internal Forest. The Forest stores non-empty nodes in the canonical fixed 63-row position space
+and maps every live leaf hash to its original bottom-row position. It exposes no proof service;
+"root-only" describes the index capability, not an ability to update from a Stump alone.
+
+On first initialization the Forest is empty. Genesis records the empty Stump, and subsequent
+blocks are processed sequentially. The index database stores an immutable record for every block
+containing the block's deletion hashes, addition hashes, resulting leaf count, and roots. These
+records use Core's internal database serialization: fixed-width little-endian leaf counts,
+CompactSize vector counts, and raw 32-byte hashes. They are not a P2P or cross-client format.
+
+The current Forest itself is deliberately not serialized. At startup, the index follows the
+committed `BaseIndex` locator, replays that branch's immutable block records from genesis, and
+checks the resulting Stump after every block. A format version and a current `(block hash,
+Stump)` marker are committed in the same LevelDB batch as the `BaseIndex` best-block locator.
+Records written ahead of a chainstate flush are harmless: startup ignores them beyond the
+committed locator. During a reorg, stale height records are first retained by block hash and the
+Forest is rebuilt to the parent before replacement blocks are applied.
+
+This replay-backed Forest is a correctness milestone, not the final mainnet storage design. Its
+startup cost is linear in indexed history and its in-memory ordered maps are not intended for a
+full mainnet bridge. The next storage milestone replaces replay with a disk-backed node/position
+store, WAL, and Utreexo undo while preserving the same block deltas and Stump results.
 
 P2P message IDs, service bits, proof compression, AssumeUtreexo checkpoints, and storage
 formats for the future full Forest are deliberately outside this initial profile.

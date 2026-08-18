@@ -160,7 +160,7 @@ def main() -> None:
         run(
             [
                 str(core_test),
-                "--run_test=utreexo_stump_tests",
+                "--run_test=utreexo_stump_tests,utreexo_forest_tests",
                 "--log_level=message",
             ],
             env=environment,

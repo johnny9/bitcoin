@@ -213,6 +213,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   index/coinstatsindex.cpp
   index/txindex.cpp
   index/txospenderindex.cpp
+  index/utreexoindex.cpp
   init.cpp
   kernel/chain.cpp
   kernel/checks.cpp
@@ -255,6 +256,8 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/txorphanage.cpp
   node/txreconciliation.cpp
   node/utxo_snapshot.cpp
+  node/utreexo/block_delta.cpp
+  node/utreexo/forest.cpp
   node/warnings.cpp
   noui.cpp
   policy/ephemeral_policy.cpp
@@ -296,6 +299,7 @@ target_link_libraries(bitcoin_node
   PRIVATE
     core_interface
     bitcoin_common
+    bitcoin_utreexo
     bitcoin_util
     $<TARGET_NAME_IF_EXISTS:bitcoin_zmq>
     leveldb

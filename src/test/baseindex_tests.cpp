@@ -14,6 +14,7 @@
 #include <index/coinstatsindex.h>
 #include <index/txindex.h>
 #include <index/txospenderindex.h>
+#include <index/utreexoindex.h>
 #include <interfaces/chain.h>
 #include <kernel/types.h>
 #include <key.h>
@@ -55,6 +56,8 @@ static const std::vector<std::pair<std::string, IndexFactory>> INDEX_FACTORIES{
         return std::make_unique<TxoSpenderIndex>(interfaces::MakeChain(node), /*n_cache_size=*/1_MiB); }},
     {"blockfilterindex", [](node::NodeContext& node) -> std::unique_ptr<BaseIndex> {
         return std::make_unique<BlockFilterIndex>(interfaces::MakeChain(node), BlockFilterType::BASIC, /*n_cache_size=*/1_MiB); }},
+    {"utreexo", [](node::NodeContext& node) -> std::unique_ptr<BaseIndex> {
+        return std::make_unique<UtreexoIndex>(interfaces::MakeChain(node), /*n_cache_size=*/1_MiB); }},
 };
 
 // Tests of generic BaseIndex functionality that is independent of which
