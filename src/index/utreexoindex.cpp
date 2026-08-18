@@ -13,7 +13,7 @@
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/stump.h>
 #include <node/utreexo/block_delta.h>
-#include <node/utreexo/forest.h>
+#include <node/utreexo/forest_store.h>
 #include <primitives/block.h>
 #include <serialize.h>
 #include <uint256.h>
@@ -91,20 +91,46 @@ UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_ca
 {
     const fs::path path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};
     fs::create_directories(path);
-    m_db = std::make_unique<BaseIndex::DB>(path / "db", n_cache_size, f_memory, f_wipe,
+    const size_t db_cache{n_cache_size / 2};
+    const size_t forest_cache{n_cache_size - db_cache};
+    m_db = std::make_unique<BaseIndex::DB>(path / "db", db_cache, f_memory, f_wipe,
                                            /*f_obfuscate=*/false, /*f_bloom=*/false);
+    m_forest = std::make_unique<node::utreexo::ForestStore>(
+        path / "forest", forest_cache, f_memory, f_wipe);
 }
 
-bool UtreexoIndex::RebuildForest(const std::optional<interfaces::BlockRef>& block)
+bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& block)
 {
-    node::utreexo::Forest rebuilt;
-    if (!block) {
-        m_forest = std::move(rebuilt);
-        m_current_block_hash.SetNull();
-        return true;
+    const int target_height{block ? block->height : -1};
+
+    // Forest batches are durable before the BaseIndex locator is committed.
+    // Rewind updates that are not on the committed branch.
+    while (m_forest->GetHeight() >= 0) {
+        bool on_target_branch{false};
+        if (block && m_forest->GetHeight() <= target_height) {
+            uint256 ancestor;
+            if (m_forest->GetHeight() == target_height) {
+                ancestor = block->hash;
+            } else if (!m_chain->findAncestorByHeight(
+                           block->hash, m_forest->GetHeight(), interfaces::FoundBlock().hash(ancestor))) {
+                LogError("Cannot find committed ancestor at height %d while reconciling %s",
+                         m_forest->GetHeight(), GetName());
+                return false;
+            }
+            on_target_branch = ancestor == m_forest->GetBlockHash();
+        }
+        if (on_target_branch) break;
+
+        const auto rewound{m_forest->Rewind(m_forest->GetBlockHash())};
+        if (!rewound) {
+            LogError("Cannot rewind %s Forest during startup: %s", GetName(), rewound.error());
+            return false;
+        }
     }
 
-    for (int height{0}; height <= block->height; ++height) {
+    // If the Forest marker is behind the BaseIndex locator, replay only the
+    // missing immutable block records from the committed branch.
+    for (int height{m_forest->GetHeight() + 1}; height <= target_height; ++height) {
         uint256 hash;
         if (height == block->height) {
             hash = block->hash;
@@ -118,21 +144,21 @@ bool UtreexoIndex::RebuildForest(const std::optional<interfaces::BlockRef>& bloc
             LogError("Cannot read %s block delta at height %d (%s)", GetName(), height, hash.ToString());
             return false;
         }
-        const auto modified{rebuilt.Modify(entry.deletions, entry.additions)};
-        if (!modified) {
+        const auto applied{m_forest->Apply(hash, height, entry.deletions, entry.additions)};
+        if (!applied) {
             LogError("Cannot replay %s block delta at height %d: %s", GetName(), height,
-                     node::utreexo::ForestErrorString(modified.error()));
+                     applied.error());
             return false;
         }
-        if (!Matches(rebuilt.GetStump(), entry.state)) {
+        if (!Matches(m_forest->GetStump(), entry.state)) {
             LogError("Root mismatch while replaying %s at height %d", GetName(), height);
             return false;
         }
     }
 
-    m_forest = std::move(rebuilt);
-    m_current_block_hash = block->hash;
-    return true;
+    return m_forest->GetHeight() == target_height &&
+        ((!block && m_forest->GetBlockHash().IsNull()) ||
+         (block && m_forest->GetBlockHash() == block->hash));
 }
 
 bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
@@ -144,12 +170,16 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         return false;
     }
 
-    if (!RebuildForest(block)) return false;
+    if (const auto loaded{m_forest->Load()}; !loaded) {
+        LogError("Cannot load %s Forest: %s", GetName(), loaded.error());
+        return false;
+    }
+    if (!ReconcileForest(block)) return false;
 
     if (block) {
         CurrentRecord current;
         if (!m_db->Read(DB_CURRENT, current) || current.block_hash != block->hash ||
-            !Matches(m_forest.GetStump(), current.state)) {
+            !Matches(m_forest->GetStump(), current.state)) {
             LogError("Cannot read committed %s state; index may be corrupted", GetName());
             return false;
         }
@@ -167,11 +197,11 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     assert(block.undo_data);
 
     if (block.height > 0) {
-        if (!block.prev_hash || m_current_block_hash != *block.prev_hash) {
+        if (!block.prev_hash || m_forest->GetBlockHash() != *block.prev_hash) {
             LogError("Previous block for %s is unexpected at height %d", GetName(), block.height);
             return false;
         }
-    } else if (!m_current_block_hash.IsNull() || m_forest.GetStump().num_leaves != 0) {
+    } else if (!m_forest->GetBlockHash().IsNull() || m_forest->GetStump().num_leaves != 0) {
         LogError("Cannot append genesis to non-empty %s", GetName());
         return false;
     }
@@ -201,15 +231,14 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         .deletions = HashLeaves(delta->deletions),
         .additions = HashLeaves(delta->additions),
     };
-    const auto modified{m_forest.Modify(entry.deletions, entry.additions)};
-    if (!modified) {
+    const auto applied{m_forest->Apply(block.hash, block.height, entry.deletions, entry.additions)};
+    if (!applied) {
         LogError("Cannot update %s Forest at height %d: %s", GetName(), block.height,
-                 node::utreexo::ForestErrorString(modified.error()));
+                 applied.error());
         return false;
     }
-    entry.state = ToRecord(m_forest.GetStump());
+    entry.state = ToRecord(m_forest->GetStump());
 
-    m_current_block_hash = block.hash;
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
     return true;
 }
@@ -218,15 +247,15 @@ bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 {
     batch.Write(DB_FORMAT, INDEX_FORMAT);
     batch.Write(DB_CURRENT, CurrentRecord{
-        .block_hash = m_current_block_hash,
-        .state = ToRecord(m_forest.GetStump()),
+        .block_hash = m_forest->GetBlockHash(),
+        .state = ToRecord(m_forest->GetStump()),
     });
     return true;
 }
 
 bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
 {
-    if (m_current_block_hash != block.hash) {
+    if (m_forest->GetBlockHash() != block.hash) {
         LogError("Cannot remove unexpected %s tip %s", GetName(), block.hash.ToString());
         return false;
     }
@@ -238,9 +267,18 @@ bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
     }
     m_db->WriteBatch(batch);
 
-    if (block.height == 0) return RebuildForest(std::nullopt);
+    const auto rewound{m_forest->Rewind(block.hash)};
+    if (!rewound) {
+        LogError("Cannot rewind %s Forest at height %d: %s", GetName(), block.height,
+                 rewound.error());
+        return false;
+    }
+    if (block.height == 0) {
+        return m_forest->GetHeight() == -1 && m_forest->GetBlockHash().IsNull();
+    }
     assert(block.prev_hash);
-    return RebuildForest(interfaces::BlockRef{*block.prev_hash, block.height - 1});
+    return m_forest->GetHeight() == block.height - 1 &&
+        m_forest->GetBlockHash() == *block.prev_hash;
 }
 
 interfaces::Chain::NotifyOptions UtreexoIndex::CustomOptions()

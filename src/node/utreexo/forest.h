@@ -15,11 +15,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace node::utreexo {
+
+class ForestStore;
 
 enum class ForestError {
     EMPTY_LEAF,
@@ -46,6 +49,7 @@ class Forest
 {
 private:
     struct Node {
+        uint64_t id{0};
         kernel::utreexo::Hash hash;
         std::weak_ptr<Node> parent;
         std::shared_ptr<Node> left;
@@ -55,17 +59,27 @@ private:
 
     std::vector<std::shared_ptr<Node>> m_roots;
     std::map<kernel::utreexo::Hash, std::shared_ptr<Node>> m_leaves;
+    std::map<uint64_t, std::shared_ptr<Node>> m_nodes;
     kernel::utreexo::Stump m_stump;
+    uint64_t m_next_node_id{1};
+    std::set<uint64_t> m_dirty_nodes;
+    std::set<uint64_t> m_erased_nodes;
+    std::set<kernel::utreexo::Hash> m_dirty_leaves;
 
+    std::shared_ptr<Node> NewNode(const kernel::utreexo::Hash& hash, bool leaf = false);
+    void MarkDirty(const std::shared_ptr<Node>& node);
+    void EraseNode(const std::shared_ptr<Node>& node);
     std::optional<uint64_t> GetPosition(const std::shared_ptr<Node>& node) const;
     std::shared_ptr<Node> GetNode(uint64_t position) const;
     void DeleteNode(const std::shared_ptr<Node>& node);
     void AddLeaf(const kernel::utreexo::Hash& hash);
     void RefreshRoots();
 
+    friend class ForestStore;
+
 public:
     const kernel::utreexo::Stump& GetStump() const { return m_stump; }
-    size_t NodeCount() const;
+    size_t NodeCount() const { return m_nodes.size(); }
     size_t LeafCount() const { return m_leaves.size(); }
 
     void Clear();

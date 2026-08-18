@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -133,6 +132,29 @@ std::string_view ForestErrorString(ForestError error)
     return "unknown forest error";
 }
 
+std::shared_ptr<Forest::Node> Forest::NewNode(const kernel::utreexo::Hash& hash, bool leaf)
+{
+    auto node{std::make_shared<Node>()};
+    node->id = m_next_node_id++;
+    node->hash = hash;
+    node->leaf = leaf;
+    m_nodes.emplace(node->id, node);
+    m_dirty_nodes.insert(node->id);
+    return node;
+}
+
+void Forest::MarkDirty(const std::shared_ptr<Node>& node)
+{
+    m_dirty_nodes.insert(node->id);
+}
+
+void Forest::EraseNode(const std::shared_ptr<Node>& node)
+{
+    m_nodes.erase(node->id);
+    m_dirty_nodes.erase(node->id);
+    m_erased_nodes.insert(node->id);
+}
+
 std::optional<uint64_t> Forest::GetPosition(const std::shared_ptr<Node>& node) const
 {
     std::vector<bool> right_path;
@@ -196,7 +218,8 @@ void Forest::DeleteNode(const std::shared_ptr<Node>& node)
         const auto root{std::ranges::find_if(m_roots, [&](const auto& candidate) {
             return candidate.get() == node.get();
         })};
-        if (root != m_roots.end()) *root = std::make_shared<Node>();
+        if (root != m_roots.end()) *root = NewNode({});
+        EraseNode(node);
         return;
     }
 
@@ -204,12 +227,15 @@ void Forest::DeleteNode(const std::shared_ptr<Node>& node)
         parent->left.get() == node.get() ? parent->right : parent->left};
     const std::shared_ptr<Node> grandparent{parent->parent.lock()};
     sibling->parent = grandparent;
+    MarkDirty(sibling);
 
     if (!grandparent) {
         const auto root{std::ranges::find_if(m_roots, [&](const auto& candidate) {
             return candidate.get() == parent.get();
         })};
         if (root != m_roots.end()) *root = sibling;
+        EraseNode(node);
+        EraseNode(parent);
         return;
     }
 
@@ -220,31 +246,35 @@ void Forest::DeleteNode(const std::shared_ptr<Node>& node)
     }
     for (std::shared_ptr<Node> current{grandparent}; current; current = current->parent.lock()) {
         current->hash = kernel::utreexo::ParentHash(current->left->hash, current->right->hash);
+        MarkDirty(current);
     }
+    EraseNode(node);
+    EraseNode(parent);
 }
 
 void Forest::AddLeaf(const kernel::utreexo::Hash& hash)
 {
-    auto node{std::make_shared<Node>()};
-    node->hash = hash;
-    node->leaf = true;
+    auto node{NewNode(hash, /*leaf=*/true)};
     m_leaves.emplace(hash, node);
+    m_dirty_leaves.insert(hash);
 
     uint64_t leaves{m_stump.num_leaves};
     while ((leaves & 1) != 0) {
         std::shared_ptr<Node> root{m_roots.back()};
         m_roots.pop_back();
         if (IsEmpty(root->hash)) {
+            EraseNode(root);
             leaves >>= 1;
             continue;
         }
 
-        auto parent{std::make_shared<Node>()};
-        parent->hash = kernel::utreexo::ParentHash(root->hash, node->hash);
+        auto parent{NewNode(kernel::utreexo::ParentHash(root->hash, node->hash))};
         parent->left = root;
         parent->right = node;
         root->parent = parent;
         node->parent = parent;
+        MarkDirty(root);
+        MarkDirty(node);
         node = std::move(parent);
         leaves >>= 1;
     }
@@ -259,22 +289,16 @@ void Forest::RefreshRoots()
     for (const auto& root : m_roots) m_stump.roots.push_back(root->hash);
 }
 
-size_t Forest::NodeCount() const
-{
-    const std::function<size_t(const std::shared_ptr<Node>&)> count = [&](const auto& node) {
-        if (!node) return size_t{0};
-        return size_t{1} + count(node->left) + count(node->right);
-    };
-    size_t total{0};
-    for (const auto& root : m_roots) total += count(root);
-    return total;
-}
-
 void Forest::Clear()
 {
     m_roots.clear();
     m_leaves.clear();
+    m_nodes.clear();
     m_stump = {};
+    m_next_node_id = 1;
+    m_dirty_nodes.clear();
+    m_erased_nodes.clear();
+    m_dirty_leaves.clear();
 }
 
 util::Expected<kernel::utreexo::Proof, ForestError> Forest::Prove(
@@ -345,6 +369,7 @@ util::Expected<void, ForestError> Forest::Modify(
     for (const auto& [position, node] : deletion_nodes) {
         (void)position;
         m_leaves.erase(node->hash);
+        m_dirty_leaves.insert(node->hash);
         DeleteNode(node);
     }
     for (const auto& hash : additions) AddLeaf(hash);

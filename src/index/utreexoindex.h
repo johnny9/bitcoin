@@ -8,7 +8,7 @@
 #include <index/base.h>
 #include <interfaces/chain.h>
 #include <kernel/utreexo/hash.h>
-#include <node/utreexo/forest.h>
+#include <node/utreexo/forest_store.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -30,16 +30,15 @@ struct UtreexoState {
 
 /**
  * Index validated blocks into the Utreexo accumulator and retain the Stump at
- * every indexed block. This root-only mode does not generate or serve proofs.
+ * every indexed block. This root-only mode does not yet serve proofs.
  */
 class UtreexoIndex final : public BaseIndex
 {
 private:
     std::unique_ptr<BaseIndex::DB> m_db;
-    node::utreexo::Forest m_forest;
-    uint256 m_current_block_hash;
+    std::unique_ptr<node::utreexo::ForestStore> m_forest;
 
-    bool RebuildForest(const std::optional<interfaces::BlockRef>& block);
+    bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
     bool AllowPrune() const override { return true; }
 
 protected:

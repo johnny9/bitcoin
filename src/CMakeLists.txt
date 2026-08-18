@@ -258,6 +258,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/utxo_snapshot.cpp
   node/utreexo/block_delta.cpp
   node/utreexo/forest.cpp
+  node/utreexo/forest_store.cpp
   node/warnings.cpp
   noui.cpp
   policy/ephemeral_policy.cpp

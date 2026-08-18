@@ -109,9 +109,11 @@ encodings instead of treating one client's private storage bytes as a wire forma
 `-utreexo=roots` enables a `BaseIndex` that requests block undo data. For each validated block,
 it reconstructs spent `LeafData` from the transaction outpoint and `CBlockUndo` coin, resolves
 the creating block hash on that block's branch, applies the exclusions above, and updates an
-internal Forest. The Forest stores non-empty nodes in the canonical fixed 63-row position space
-and maps every live leaf hash to its original bottom-row position. It exposes no proof service;
-"root-only" describes the index capability, not an ability to update from a Stump alone.
+internal Forest. The Forest retains the contracted tree topology used by rustreexo: when a leaf
+is deleted, its sibling replaces the removed branch and may move above the bottom row. Internal
+positions use the minimum row count for the current Forest, while proof targets are translated to
+the canonical fixed 63-row wire space. It exposes no proof service yet; "root-only" describes the
+index capability, not an ability to update from a Stump alone.
 
 On first initialization the Forest is empty. Genesis records the empty Stump, and subsequent
 blocks are processed sequentially. The index database stores an immutable record for every block
@@ -119,18 +121,26 @@ containing the block's deletion hashes, addition hashes, resulting leaf count, a
 records use Core's internal database serialization: fixed-width little-endian leaf counts,
 CompactSize vector counts, and raw 32-byte hashes. They are not a P2P or cross-client format.
 
-The current Forest itself is deliberately not serialized. At startup, the index follows the
-committed `BaseIndex` locator, replays that branch's immutable block records from genesis, and
-checks the resulting Stump after every block. A format version and a current `(block hash,
-Stump)` marker are committed in the same LevelDB batch as the `BaseIndex` best-block locator.
-Records written ahead of a chainstate flush are harmless: startup ignores them beyond the
-committed locator. During a reorg, stale height records are first retained by block hash and the
-Forest is rebuilt to the parent before replacement blocks are applied.
+The current Forest is persisted in a separate LevelDB. Every live node has a stable numeric ID and
+a record containing its hash, parent, children, and leaf flag. A second keyspace maps each live
+leaf hash to its node ID. Metadata records the Forest block hash, height, `NumLeaves`, root node
+IDs, root hashes, and next node ID. Startup reconstructs the pointer topology from those records
+and validates parent links, leaf lookups, branch hashes, root hashes, root shape, and Stump shape.
+The current implementation keeps that reconstructed topology in memory after loading; replacing
+it with a bounded node cache is a later performance optimization and does not change the format.
 
-This replay-backed Forest is a correctness milestone, not the final mainnet storage design. Its
-startup cost is linear in indexed history and its in-memory ordered maps are not intended for a
-full mainnet bridge. The next storage milestone replaces replay with a disk-backed node/position
-store, WAL, and Utreexo undo while preserving the same block deltas and Stump results.
+Each block update records the prior values of every changed node and leaf key. The changed keys,
+per-block undo, and new Forest metadata are written in one synchronous LevelDB batch, using
+LevelDB's WAL and atomic batch semantics. Reorgs restore the exact prior records instead of
+replaying from genesis.
+
+The Forest database and `BaseIndex` database intentionally use separate atomic batches. Their
+block hashes form a shared commit identity. On normal startup they match and no replay is needed.
+If a crash leaves the Forest ahead of the committed `BaseIndex` locator, startup rewinds it with
+Utreexo undo. If the Forest is behind, startup replays only missing immutable block records. A
+format version and the committed `(block hash, Stump)` marker remain in the same batch as the
+`BaseIndex` best-block locator, so reconciliation finishes by checking both stores describe the
+same committed state.
 
 P2P message IDs, service bits, proof compression, AssumeUtreexo checkpoints, and storage
-formats for the future full Forest are deliberately outside this initial profile.
+formats for proof-serving RPC responses are deliberately outside this initial profile.

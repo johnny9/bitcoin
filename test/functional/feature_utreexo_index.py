@@ -31,7 +31,7 @@ class UtreexoIndexTest(BitcoinTestFramework):
         self.generate(wallet, 1)
         self.wait_for_index()
 
-        self.log.info("Reload the committed Forest from block deltas")
+        self.log.info("Reload the committed per-node Forest store")
         self.restart_node(0, ["-utreexo=roots"])
         self.wait_for_index()
 

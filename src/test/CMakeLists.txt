@@ -128,6 +128,7 @@ add_executable(test_bitcoin
   utreexo_block_tests.cpp
   utreexo_forest_tests.cpp
   utreexo_leaf_tests.cpp
+  utreexo_forest_store_tests.cpp
   utreexo_stump_tests.cpp
   utreexoindex_tests.cpp
   util_check_tests.cpp
