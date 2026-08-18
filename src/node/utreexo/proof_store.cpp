@@ -58,6 +58,32 @@ ProofStore::ProofStore(const fs::path& path)
     fs::create_directories(m_path);
 }
 
+util::Expected<void, std::string> ProofStore::Wipe(const fs::path& path)
+{
+    if (!fs::exists(path)) return {};
+    try {
+        for (const fs::directory_entry& entry : fs::directory_iterator{path}) {
+            if (!ProofFileNumber(entry.path())) continue;
+            std::error_code error;
+            if (!entry.is_regular_file(error) || error) {
+                if (error) {
+                    return util::Unexpected{std::string{"cannot inspect Utreexo proof file: "} +
+                                            error.message()};
+                }
+                continue;
+            }
+            fs::remove(entry.path(), error);
+            if (error) {
+                return util::Unexpected{std::string{"cannot remove Utreexo proof file: "} +
+                                        error.message()};
+            }
+        }
+        return {};
+    } catch (const std::exception& error) {
+        return util::Unexpected{std::string{"cannot wipe Utreexo proof store: "} + error.what()};
+    }
+}
+
 util::Expected<void, std::string> ProofStore::Recover(const FlatFilePos& committed_pos)
 {
     if (committed_pos.IsNull() || committed_pos.nFile < 0 ||

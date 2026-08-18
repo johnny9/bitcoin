@@ -40,6 +40,9 @@ public:
 
     explicit ProofStore(const fs::path& path);
 
+    /** Remove every recognized proof data file while preserving unrelated files. */
+    static util::Expected<void, std::string> Wipe(const fs::path& path);
+
     /** Truncate uncommitted tail data and resume at the committed position. */
     util::Expected<void, std::string> Recover(const FlatFilePos& committed_pos);
 

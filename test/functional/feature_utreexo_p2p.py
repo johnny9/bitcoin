@@ -349,7 +349,10 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert "uproof" not in peer.last_message
 
         self.log.info("Advertise current-proof service and serve retained proofs in bridge mode")
+        proof_path = node.chain_path / "indexes" / "utreexo" / "proofs"
+        assert list(proof_path.glob("upr*.dat"))
         self.restart_node(0, ["-utreexo=bridge", "-reindex-utreexo"])
+        assert not list(proof_path.glob("upr*.dat"))
         self.wait_for_index()
         bridge_info = node.getutreexoinfo()
         assert_equal(bridge_info["mode"], "bridge")

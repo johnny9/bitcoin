@@ -38,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -222,6 +223,11 @@ UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_ca
 {
     const fs::path path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};
     fs::create_directories(path);
+    if (f_wipe) {
+        if (const auto wiped{node::utreexo::ProofStore::Wipe(path / "proofs")}; !wiped) {
+            throw std::runtime_error{wiped.error()};
+        }
+    }
     const size_t db_cache{n_cache_size / 2};
     const size_t forest_cache{n_cache_size - db_cache};
     m_db = std::make_unique<BaseIndex::DB>(path / "db", db_cache, f_memory, f_wipe,

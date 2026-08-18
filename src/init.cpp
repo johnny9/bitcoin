@@ -563,7 +563,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain and serve recent proofs, archive=retain and serve all block proofs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexocache=<n>", strprintf("Memory budget in MiB for the Utreexo Forest database and bounded node cache (minimum: %d, default: %d)", MIN_UTREEXO_CACHE_MIB, DEFAULT_UTREEXO_CACHE_MIB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index and Forest", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index, Forest, and proof archive", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
                  strprintf("Maintain an index of compact filters by block (default: %s, values: %s).", DEFAULT_BLOCKFILTERINDEX, ListBlockFilterTypes()) +
                  " If <type> is not supplied or if <type> = 1, indexes for all known types are enabled.",

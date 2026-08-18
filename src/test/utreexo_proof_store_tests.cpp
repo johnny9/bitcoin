@@ -126,4 +126,25 @@ BOOST_AUTO_TEST_CASE(recover_removes_all_later_files_across_gaps)
     BOOST_CHECK(fs::exists(path / "unrelated.dat"));
 }
 
+BOOST_AUTO_TEST_CASE(wipe_removes_only_proof_files)
+{
+    const fs::path path{m_path_root / "wipe_proof_store"};
+    node::utreexo::ProofStore store{path};
+    BOOST_REQUIRE(store.Recover(FlatFilePos{0, 0}).has_value());
+    BOOST_REQUIRE(store.Write(std::vector<unsigned char>{0x01, 0x02, 0x03}).has_value());
+    BOOST_REQUIRE(store.Commit().has_value());
+
+    for (const char* name : {"upr00003.dat", "unrelated.dat"}) {
+        FILE* file{fsbridge::fopen(path / name, "wb")};
+        BOOST_REQUIRE(file != nullptr);
+        BOOST_REQUIRE_EQUAL(std::fputc(0, file), 0);
+        BOOST_REQUIRE_EQUAL(std::fclose(file), 0);
+    }
+
+    BOOST_REQUIRE(node::utreexo::ProofStore::Wipe(path).has_value());
+    BOOST_CHECK(!fs::exists(path / "upr00000.dat"));
+    BOOST_CHECK(!fs::exists(path / "upr00003.dat"));
+    BOOST_CHECK(fs::exists(path / "unrelated.dat"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
