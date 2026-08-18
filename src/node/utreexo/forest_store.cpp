@@ -8,7 +8,6 @@
 #include <kernel/utreexo/hash.h>
 #include <kernel/utreexo/proof.h>
 #include <kernel/utreexo/stump.h>
-#include <node/utreexo/forest.h>
 #include <serialize.h>
 #include <uint256.h>
 #include <util/expected.h>
@@ -18,10 +17,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <list>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,7 +37,11 @@ constexpr uint8_t DB_METADATA{'M'};
 constexpr uint8_t DB_NODE{'N'};
 constexpr uint8_t DB_LEAF{'L'};
 constexpr uint8_t DB_UNDO{'U'};
-constexpr uint32_t FOREST_STORE_FORMAT{1};
+constexpr uint32_t FOREST_STORE_FORMAT{3};
+constexpr uint8_t MAX_FOREST_ROWS{63};
+// Includes the unordered-map/list bookkeeping and allocator overhead, not
+// only the serialized 57-byte NodeRecord.
+constexpr size_t NODE_CACHE_ENTRY_BYTES{256};
 
 struct NodeRecord {
     uint64_t parent{0};
@@ -52,14 +60,18 @@ struct MetadataRecord {
     uint256 block_hash;
     int height{-1};
     uint64_t num_leaves{0};
+    uint64_t live_leaves{0};
+    uint64_t node_count{0};
     uint64_t next_node_id{1};
     std::vector<uint64_t> roots;
     std::vector<kernel::utreexo::Hash> root_hashes;
+    std::vector<uint256> undo_hashes;
 
     SERIALIZE_METHODS(MetadataRecord, obj)
     {
-        READWRITE(obj.block_hash, obj.height, obj.num_leaves, obj.next_node_id,
-                  obj.roots, obj.root_hashes);
+        READWRITE(obj.block_hash, obj.height, obj.num_leaves, obj.live_leaves,
+                  obj.node_count, obj.next_node_id, obj.roots, obj.root_hashes,
+                  obj.undo_hashes);
     }
 };
 
@@ -104,158 +116,821 @@ bool IsEmpty(const kernel::utreexo::Hash& hash)
     return std::ranges::all_of(hash, [](unsigned char byte) { return byte == 0; });
 }
 
+uint8_t TreeRows(uint64_t num_leaves)
+{
+    return num_leaves == 0 ? 0 : std::bit_width(num_leaves - 1);
+}
+
+uint64_t PositionMask(uint8_t forest_rows)
+{
+    const unsigned __int128 width{static_cast<unsigned __int128>(2) << forest_rows};
+    return static_cast<uint64_t>(width - 1);
+}
+
+uint8_t DetectRow(uint64_t position, uint8_t forest_rows)
+{
+    uint8_t row{0};
+    uint64_t marker{uint64_t{1} << forest_rows};
+    while ((position & marker) != 0) {
+        ++row;
+        marker >>= 1;
+    }
+    return row;
+}
+
+uint64_t StartPositionAtRow(uint8_t row, uint8_t forest_rows)
+{
+    const unsigned __int128 width{static_cast<unsigned __int128>(2) << forest_rows};
+    return static_cast<uint64_t>(width -
+        (static_cast<unsigned __int128>(2) << (forest_rows - row)));
+}
+
+uint64_t Translate(uint64_t position, uint8_t from_rows, uint8_t to_rows)
+{
+    const uint8_t row{DetectRow(position, from_rows)};
+    if (row == 0) return position;
+    return position - StartPositionAtRow(row, from_rows) + StartPositionAtRow(row, to_rows);
+}
+
+uint64_t Parent(uint64_t position, uint8_t forest_rows)
+{
+    return (position >> 1) | (uint64_t{1} << forest_rows);
+}
+
+uint64_t LeftChild(uint64_t position, uint8_t forest_rows)
+{
+    return (position << 1) & PositionMask(forest_rows);
+}
+
+uint64_t RootPosition(uint64_t num_leaves, uint8_t row, uint8_t forest_rows)
+{
+    const unsigned __int128 mask{PositionMask(forest_rows)};
+    const unsigned __int128 before{
+        static_cast<unsigned __int128>(num_leaves) & (mask << (row + 1))};
+    const unsigned __int128 shifted{
+        (before >> row) | (mask << (forest_rows + 1 - row))};
+    return static_cast<uint64_t>(shifted & mask);
+}
+
+bool IsRootPosition(uint64_t position, uint64_t num_leaves, uint8_t forest_rows)
+{
+    const uint8_t row{DetectRow(position, forest_rows)};
+    return ((num_leaves >> row) & 1) != 0 &&
+        RootPosition(num_leaves, row, forest_rows) == position;
+}
+
+std::vector<uint64_t> ProofPositions(
+    std::vector<uint64_t> targets, uint64_t num_leaves, uint8_t forest_rows)
+{
+    std::sort(targets.begin(), targets.end());
+    std::vector<uint64_t> proof_positions;
+    proof_positions.reserve(targets.size() * (forest_rows + 1));
+
+    for (uint8_t row{0}; row <= forest_rows; ++row) {
+        for (size_t i{0}; i < targets.size(); ++i) {
+            const uint64_t target{targets[i]};
+            if (DetectRow(target, forest_rows) != row ||
+                IsRootPosition(target, num_leaves, forest_rows)) {
+                continue;
+            }
+            if (i + 1 < targets.size() && (target | 1) == targets[i + 1]) {
+                targets[i] = Parent(target, forest_rows);
+                ++i;
+                continue;
+            }
+            proof_positions.push_back(target ^ 1);
+            targets[i] = Parent(target, forest_rows);
+        }
+        std::sort(targets.begin(), targets.end());
+    }
+    return proof_positions;
+}
+
+template <typename ReadNode>
+std::optional<uint64_t> GetPosition(
+    uint64_t node_id, const MetadataRecord& metadata, ReadNode&& read_node)
+{
+    std::vector<bool> right_path;
+    uint64_t current_id{node_id};
+    for (uint8_t depth{0}; depth <= MAX_FOREST_ROWS; ++depth) {
+        const auto current{read_node(current_id)};
+        if (!current) return std::nullopt;
+        if (current->parent == 0) break;
+        const auto parent{read_node(current->parent)};
+        if (!parent) return std::nullopt;
+        if (parent->left == current_id) {
+            right_path.push_back(false);
+        } else if (parent->right == current_id) {
+            right_path.push_back(true);
+        } else {
+            return std::nullopt;
+        }
+        current_id = current->parent;
+        if (depth == MAX_FOREST_ROWS) return std::nullopt;
+    }
+
+    const uint8_t forest_rows{TreeRows(metadata.num_leaves)};
+    size_t root_index{0};
+    for (int row{forest_rows}; row >= 0; --row) {
+        if (((metadata.num_leaves >> row) & 1) == 0) continue;
+        if (root_index >= metadata.roots.size()) return std::nullopt;
+        if (metadata.roots[root_index] == current_id) {
+            uint64_t position{RootPosition(metadata.num_leaves, row, forest_rows)};
+            for (auto it{right_path.rbegin()}; it != right_path.rend(); ++it) {
+                position = LeftChild(position, forest_rows) + (*it ? 1 : 0);
+            }
+            return position;
+        }
+        ++root_index;
+    }
+    return std::nullopt;
+}
+
+template <typename ReadNode>
+std::optional<NodeRecord> GetNodeAtPosition(
+    uint64_t position, const MetadataRecord& metadata, ReadNode&& read_node)
+{
+    const uint8_t forest_rows{TreeRows(metadata.num_leaves)};
+    const uint8_t target_row{DetectRow(position, forest_rows)};
+    size_t root_index{0};
+
+    for (int row{forest_rows}; row >= 0; --row) {
+        if (((metadata.num_leaves >> row) & 1) == 0) continue;
+        if (root_index >= metadata.roots.size()) return std::nullopt;
+        uint64_t node_id{metadata.roots[root_index++]};
+        if (target_row > row) continue;
+
+        uint64_t ancestor{position};
+        std::vector<bool> right_path;
+        for (uint8_t current_row{target_row}; current_row < row; ++current_row) {
+            right_path.push_back((ancestor & 1) != 0);
+            ancestor = Parent(ancestor, forest_rows);
+        }
+        if (ancestor != RootPosition(metadata.num_leaves, row, forest_rows)) continue;
+
+        auto node{read_node(node_id)};
+        if (!node) return std::nullopt;
+        for (auto it{right_path.rbegin()}; it != right_path.rend(); ++it) {
+            node_id = *it ? node->right : node->left;
+            if (node_id == 0) return std::nullopt;
+            node = read_node(node_id);
+            if (!node) return std::nullopt;
+        }
+        return node;
+    }
+    return std::nullopt;
+}
+
+template <typename ReadNode, typename ReadLeaf>
+util::Expected<kernel::utreexo::Proof, ForestError> ProveFromDisk(
+    std::span<const kernel::utreexo::Hash> leaves,
+    const MetadataRecord& metadata,
+    ReadNode&& read_node,
+    ReadLeaf&& read_leaf)
+{
+    kernel::utreexo::Proof proof;
+    proof.targets.reserve(leaves.size());
+    std::vector<uint64_t> internal_targets;
+    internal_targets.reserve(leaves.size());
+    std::set<kernel::utreexo::Hash> requested;
+    const uint8_t forest_rows{TreeRows(metadata.num_leaves)};
+
+    for (const auto& hash : leaves) {
+        if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
+        if (!requested.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
+        const auto leaf_id{read_leaf(hash)};
+        if (!leaf_id) return util::Unexpected{ForestError::MISSING_LEAF};
+        const auto position{GetPosition(*leaf_id, metadata, read_node)};
+        if (!position) return util::Unexpected{ForestError::MISSING_NODE};
+        internal_targets.push_back(*position);
+        proof.targets.push_back(Translate(*position, forest_rows, MAX_FOREST_ROWS));
+    }
+
+    const std::vector<uint64_t> positions{
+        ProofPositions(internal_targets, metadata.num_leaves, forest_rows)};
+    proof.hashes.reserve(positions.size());
+    for (const uint64_t position : positions) {
+        const auto node{GetNodeAtPosition(position, metadata, read_node)};
+        if (!node) return util::Unexpected{ForestError::MISSING_NODE};
+        proof.hashes.push_back(node->hash);
+    }
+    return proof;
+}
+
 } // namespace
 
-ForestStore::ForestStore(const fs::path& path, size_t cache_size, bool memory, bool wipe)
-    : m_db{std::make_unique<CDBWrapper>(DBParams{
-          .path = path,
-          .cache_bytes = cache_size,
-          .memory_only = memory,
-          .wipe_data = wipe,
-          .obfuscate = false,
-          .bloom_filter = true,
-      })}
+class ForestStore::Impl
+{
+private:
+    struct CacheEntry {
+        NodeRecord record;
+        std::list<uint64_t>::iterator position;
+    };
+
+    std::unique_ptr<CDBWrapper> m_db;
+    size_t m_undo_retention;
+    MetadataRecord m_metadata;
+    kernel::utreexo::Stump m_stump;
+    size_t m_node_cache_capacity;
+    mutable std::list<uint64_t> m_node_lru;
+    mutable std::unordered_map<uint64_t, CacheEntry> m_node_cache;
+
+    void CacheNode(uint64_t id, const NodeRecord& record) const
+    {
+        if (m_node_cache_capacity == 0) return;
+        if (const auto found{m_node_cache.find(id)}; found != m_node_cache.end()) {
+            found->second.record = record;
+            m_node_lru.splice(m_node_lru.begin(), m_node_lru, found->second.position);
+            return;
+        }
+        while (m_node_cache.size() >= m_node_cache_capacity) {
+            const uint64_t expired{m_node_lru.back()};
+            m_node_lru.pop_back();
+            m_node_cache.erase(expired);
+        }
+        m_node_lru.push_front(id);
+        m_node_cache.emplace(id, CacheEntry{record, m_node_lru.begin()});
+    }
+
+    void EraseCachedNode(uint64_t id) const
+    {
+        const auto found{m_node_cache.find(id)};
+        if (found == m_node_cache.end()) return;
+        m_node_lru.erase(found->second.position);
+        m_node_cache.erase(found);
+    }
+
+    std::optional<NodeRecord> ReadNode(uint64_t id) const
+    {
+        if (id == 0) return std::nullopt;
+        if (const auto found{m_node_cache.find(id)}; found != m_node_cache.end()) {
+            m_node_lru.splice(m_node_lru.begin(), m_node_lru, found->second.position);
+            return found->second.record;
+        }
+        NodeRecord record;
+        if (!m_db->Read(NodeKey(id), record)) return std::nullopt;
+        CacheNode(id, record);
+        return record;
+    }
+
+    std::optional<uint64_t> ReadLeaf(const kernel::utreexo::Hash& hash) const
+    {
+        uint64_t id{0};
+        if (!m_db->Read(LeafKey(hash), id) || id == 0) return std::nullopt;
+        return id;
+    }
+
+    void SetMetadata(MetadataRecord metadata)
+    {
+        m_metadata = std::move(metadata);
+        m_stump.num_leaves = m_metadata.num_leaves;
+        m_stump.roots = m_metadata.root_hashes;
+    }
+
+    class WorkingState
+    {
+    private:
+        Impl& m_base;
+        MetadataRecord m_metadata;
+        std::map<uint64_t, std::optional<NodeRecord>> m_nodes;
+        std::map<uint64_t, std::optional<NodeRecord>> m_original_nodes;
+        std::map<kernel::utreexo::Hash, std::optional<uint64_t>> m_leaves;
+        std::map<kernel::utreexo::Hash, std::optional<uint64_t>> m_original_leaves;
+
+        [[noreturn]] static void Corrupt(const std::string& message)
+        {
+            throw std::runtime_error{"corrupt Forest: " + message};
+        }
+
+        std::optional<NodeRecord> ReadNode(uint64_t id) const
+        {
+            if (const auto found{m_nodes.find(id)}; found != m_nodes.end()) return found->second;
+            return m_base.ReadNode(id);
+        }
+
+        NodeRecord RequireNode(uint64_t id) const
+        {
+            const auto node{ReadNode(id)};
+            if (!node) Corrupt("missing node " + std::to_string(id));
+            return *node;
+        }
+
+        std::optional<uint64_t> ReadLeaf(const kernel::utreexo::Hash& hash) const
+        {
+            if (const auto found{m_leaves.find(hash)}; found != m_leaves.end()) return found->second;
+            return m_base.ReadLeaf(hash);
+        }
+
+        void CaptureNode(uint64_t id)
+        {
+            if (m_original_nodes.contains(id)) return;
+            m_original_nodes.emplace(id, m_base.ReadNode(id));
+        }
+
+        void PutNode(uint64_t id, const NodeRecord& record)
+        {
+            if (!ReadNode(id)) Corrupt("updating missing node " + std::to_string(id));
+            CaptureNode(id);
+            m_nodes[id] = record;
+        }
+
+        uint64_t NewNode(const kernel::utreexo::Hash& hash, bool leaf = false)
+        {
+            if (m_metadata.next_node_id == 0) Corrupt("node id overflow");
+            const uint64_t id{m_metadata.next_node_id++};
+            if (m_base.ReadNode(id)) Corrupt("next node id already exists");
+            m_original_nodes.emplace(id, std::nullopt);
+            m_nodes[id] = NodeRecord{.hash = hash, .leaf = leaf};
+            ++m_metadata.node_count;
+            return id;
+        }
+
+        void EraseNode(uint64_t id)
+        {
+            if (!ReadNode(id)) Corrupt("erasing missing node " + std::to_string(id));
+            CaptureNode(id);
+            m_nodes[id] = std::nullopt;
+            if (m_metadata.node_count == 0) Corrupt("node count underflow");
+            --m_metadata.node_count;
+        }
+
+        void PutLeaf(const kernel::utreexo::Hash& hash, std::optional<uint64_t> id)
+        {
+            const auto before{ReadLeaf(hash)};
+            if (!m_original_leaves.contains(hash)) {
+                m_original_leaves.emplace(hash, m_base.ReadLeaf(hash));
+            }
+            m_leaves[hash] = id;
+            if (!before && id) {
+                ++m_metadata.live_leaves;
+            } else if (before && !id) {
+                if (m_metadata.live_leaves == 0) Corrupt("leaf count underflow");
+                --m_metadata.live_leaves;
+            }
+        }
+
+        void DeleteNode(uint64_t id)
+        {
+            const NodeRecord node{RequireNode(id)};
+            if (!node.leaf) Corrupt("deletion target is not a leaf");
+            if (node.parent == 0) {
+                const auto root{std::ranges::find(m_metadata.roots, id)};
+                if (root == m_metadata.roots.end()) Corrupt("root leaf is not indexed as a root");
+                *root = NewNode({});
+                EraseNode(id);
+                return;
+            }
+
+            const uint64_t parent_id{node.parent};
+            const NodeRecord parent{RequireNode(parent_id)};
+            uint64_t sibling_id{0};
+            if (parent.left == id) {
+                sibling_id = parent.right;
+            } else if (parent.right == id) {
+                sibling_id = parent.left;
+            } else {
+                Corrupt("parent does not reference deletion target");
+            }
+            NodeRecord sibling{RequireNode(sibling_id)};
+            const uint64_t grandparent_id{parent.parent};
+            sibling.parent = grandparent_id;
+            PutNode(sibling_id, sibling);
+
+            if (grandparent_id == 0) {
+                const auto root{std::ranges::find(m_metadata.roots, parent_id)};
+                if (root == m_metadata.roots.end()) Corrupt("parent is not indexed as a root");
+                *root = sibling_id;
+                EraseNode(id);
+                EraseNode(parent_id);
+                return;
+            }
+
+            NodeRecord grandparent{RequireNode(grandparent_id)};
+            if (grandparent.left == parent_id) {
+                grandparent.left = sibling_id;
+            } else if (grandparent.right == parent_id) {
+                grandparent.right = sibling_id;
+            } else {
+                Corrupt("grandparent does not reference parent");
+            }
+            PutNode(grandparent_id, grandparent);
+
+            for (uint64_t current_id{grandparent_id}; current_id != 0;) {
+                NodeRecord current{RequireNode(current_id)};
+                const NodeRecord left{RequireNode(current.left)};
+                const NodeRecord right{RequireNode(current.right)};
+                current.hash = kernel::utreexo::ParentHash(left.hash, right.hash);
+                PutNode(current_id, current);
+                current_id = current.parent;
+            }
+            EraseNode(id);
+            EraseNode(parent_id);
+        }
+
+        void AddLeaf(const kernel::utreexo::Hash& hash)
+        {
+            uint64_t node_id{NewNode(hash, /*leaf=*/true)};
+            PutLeaf(hash, node_id);
+
+            uint64_t leaves{m_metadata.num_leaves};
+            while ((leaves & 1) != 0) {
+                if (m_metadata.roots.empty()) Corrupt("missing root while appending leaf");
+                const uint64_t root_id{m_metadata.roots.back()};
+                m_metadata.roots.pop_back();
+                NodeRecord root{RequireNode(root_id)};
+                if (IsEmpty(root.hash)) {
+                    EraseNode(root_id);
+                    leaves >>= 1;
+                    continue;
+                }
+
+                NodeRecord node{RequireNode(node_id)};
+                const uint64_t parent_id{NewNode(kernel::utreexo::ParentHash(root.hash, node.hash))};
+                NodeRecord parent{RequireNode(parent_id)};
+                parent.left = root_id;
+                parent.right = node_id;
+                PutNode(parent_id, parent);
+                root.parent = parent_id;
+                node.parent = parent_id;
+                PutNode(root_id, root);
+                PutNode(node_id, node);
+                node_id = parent_id;
+                leaves >>= 1;
+            }
+            m_metadata.roots.push_back(node_id);
+            ++m_metadata.num_leaves;
+        }
+
+        void RefreshRoots()
+        {
+            m_metadata.root_hashes.clear();
+            m_metadata.root_hashes.reserve(m_metadata.roots.size());
+            for (const uint64_t id : m_metadata.roots) {
+                m_metadata.root_hashes.push_back(RequireNode(id).hash);
+            }
+        }
+
+    public:
+        explicit WorkingState(Impl& base) : m_base{base}, m_metadata{base.m_metadata} {}
+
+        util::Expected<void, ForestError> Modify(
+            std::span<const kernel::utreexo::Hash> deletions,
+            std::span<const kernel::utreexo::Hash> additions)
+        {
+            if (additions.size() > kernel::utreexo::MAX_NUM_LEAVES - m_metadata.num_leaves) {
+                return util::Unexpected{ForestError::LEAF_COUNT_OVERFLOW};
+            }
+
+            std::set<kernel::utreexo::Hash> deleted;
+            std::vector<std::pair<uint64_t, uint64_t>> deletion_nodes;
+            deletion_nodes.reserve(deletions.size());
+            for (const auto& hash : deletions) {
+                if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
+                if (!deleted.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
+                const auto leaf_id{ReadLeaf(hash)};
+                if (!leaf_id) return util::Unexpected{ForestError::MISSING_LEAF};
+                const auto position{GetPosition(*leaf_id, m_metadata,
+                    [&](uint64_t id) { return ReadNode(id); })};
+                if (!position) return util::Unexpected{ForestError::MISSING_NODE};
+                deletion_nodes.emplace_back(*position, *leaf_id);
+            }
+
+            std::set<kernel::utreexo::Hash> added;
+            for (const auto& hash : additions) {
+                if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
+                if (!added.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
+                if (ReadLeaf(hash) && !deleted.contains(hash)) {
+                    return util::Unexpected{ForestError::DUPLICATE_LEAF};
+                }
+            }
+
+            std::sort(deletion_nodes.begin(), deletion_nodes.end());
+            for (const auto& [position, id] : deletion_nodes) {
+                (void)position;
+                const NodeRecord node{RequireNode(id)};
+                PutLeaf(node.hash, std::nullopt);
+                DeleteNode(id);
+            }
+            for (const auto& hash : additions) AddLeaf(hash);
+            RefreshRoots();
+            return {};
+        }
+
+        void Commit(const uint256& block_hash, int height)
+        {
+            UndoRecord undo{.previous = m_base.m_metadata, .nodes = {}, .leaves = {}};
+            // The retained undo chain lives only in current metadata. Copying it
+            // into every UndoRecord would make each block's undo grow linearly.
+            undo.previous.undo_hashes.clear();
+            undo.nodes.reserve(m_original_nodes.size());
+            for (const auto& [id, original] : m_original_nodes) {
+                undo.nodes.push_back(NodeUndo{
+                    .id = id,
+                    .existed = original.has_value(),
+                    .record = original.value_or(NodeRecord{}),
+                });
+            }
+            undo.leaves.reserve(m_original_leaves.size());
+            for (const auto& [hash, original] : m_original_leaves) {
+                undo.leaves.push_back(LeafUndo{
+                    .hash = hash,
+                    .existed = original.has_value(),
+                    .id = original.value_or(0),
+                });
+            }
+
+            m_metadata.block_hash = block_hash;
+            m_metadata.height = height;
+            m_metadata.undo_hashes = m_base.m_metadata.undo_hashes;
+            m_metadata.undo_hashes.push_back(block_hash);
+
+            CDBBatch batch(*m_base.m_db);
+            for (const auto& [id, record] : m_nodes) {
+                if (record) {
+                    batch.Write(NodeKey(id), *record);
+                } else {
+                    batch.Erase(NodeKey(id));
+                }
+            }
+            for (const auto& [hash, id] : m_leaves) {
+                if (id) {
+                    batch.Write(LeafKey(hash), *id);
+                } else {
+                    batch.Erase(LeafKey(hash));
+                }
+            }
+            batch.Write(UndoKey(block_hash), undo);
+            batch.Write(DB_METADATA, m_metadata);
+            batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
+            m_base.m_db->WriteBatch(batch, /*fSync=*/false);
+
+            m_base.SetMetadata(m_metadata);
+            for (const auto& [id, record] : m_nodes) {
+                m_base.EraseCachedNode(id);
+                if (record) m_base.CacheNode(id, *record);
+            }
+        }
+    };
+
+public:
+    Impl(const fs::path& path, size_t cache_size, bool memory, bool wipe, size_t undo_retention)
+        : m_db{std::make_unique<CDBWrapper>(DBParams{
+              .path = path,
+              .cache_bytes = cache_size / 2,
+              .memory_only = memory,
+              .wipe_data = wipe,
+              .obfuscate = false,
+              .bloom_filter = true,
+          })},
+          m_undo_retention{std::max<size_t>(1, undo_retention)},
+          m_node_cache_capacity{(cache_size - cache_size / 2) / NODE_CACHE_ENTRY_BYTES}
+    {
+    }
+
+    util::Expected<void, std::string> Load()
+    {
+        try {
+            uint32_t format{0};
+            const bool have_format{m_db->Read(DB_FORMAT, format)};
+            MetadataRecord metadata;
+            const bool have_metadata{m_db->Read(DB_METADATA, metadata)};
+            if (!have_format && !have_metadata) {
+                CDBBatch batch(*m_db);
+                batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
+                batch.Write(DB_METADATA, MetadataRecord{});
+                m_db->WriteBatch(batch, /*fSync=*/true);
+                SetMetadata({});
+                m_node_cache.clear();
+                m_node_lru.clear();
+                return {};
+            }
+            if (!have_format || format != FOREST_STORE_FORMAT || !have_metadata) {
+                return util::Unexpected{std::string{
+                    "unsupported or incomplete Forest store format; rebuild the Utreexo index"}};
+            }
+            if ((metadata.height < 0) != metadata.block_hash.IsNull()) {
+                return util::Unexpected{std::string{"invalid Forest tip marker"}};
+            }
+            if (metadata.roots.size() != metadata.root_hashes.size() ||
+                metadata.roots.size() != static_cast<size_t>(std::popcount(metadata.num_leaves))) {
+                return util::Unexpected{std::string{"Forest root shape mismatch"}};
+            }
+            if (metadata.next_node_id == 0 || metadata.node_count >= metadata.next_node_id ||
+                metadata.live_leaves > metadata.node_count ||
+                metadata.live_leaves > metadata.num_leaves) {
+                return util::Unexpected{std::string{"invalid Forest counters"}};
+            }
+            kernel::utreexo::Stump stump{
+                .num_leaves = metadata.num_leaves,
+                .roots = metadata.root_hashes,
+            };
+            if (const auto valid{stump.Validate()}; !valid) {
+                return util::Unexpected{std::string{"invalid persisted Forest Stump: "} +
+                    std::string{kernel::utreexo::ErrorString(valid.error())}};
+            }
+
+            m_node_cache.clear();
+            m_node_lru.clear();
+            for (size_t i{0}; i < metadata.roots.size(); ++i) {
+                const auto root{ReadNode(metadata.roots[i])};
+                if (!root || root->parent != 0 || root->hash != metadata.root_hashes[i]) {
+                    return util::Unexpected{std::string{"invalid Forest root record"}};
+                }
+                if (IsEmpty(root->hash) &&
+                    (root->leaf || root->left != 0 || root->right != 0)) {
+                    return util::Unexpected{std::string{"invalid empty Forest root"}};
+                }
+            }
+            if (metadata.undo_hashes.size() > static_cast<size_t>(metadata.height + 1)) {
+                return util::Unexpected{std::string{"Forest undo chain is longer than its height"}};
+            }
+            if (!metadata.undo_hashes.empty() &&
+                metadata.undo_hashes.back() != metadata.block_hash) {
+                return util::Unexpected{std::string{"Forest undo chain does not end at its tip"}};
+            }
+            SetMetadata(std::move(metadata));
+            return {};
+        } catch (const std::exception& e) {
+            return util::Unexpected{std::string{"loading Forest store failed: "} + e.what()};
+        }
+    }
+
+    util::Expected<kernel::utreexo::Proof, ForestError> Prove(
+        std::span<const kernel::utreexo::Hash> leaves) const
+    {
+        try {
+            return ProveFromDisk(leaves, m_metadata,
+                [&](uint64_t id) { return ReadNode(id); },
+                [&](const kernel::utreexo::Hash& hash) { return ReadLeaf(hash); });
+        } catch (const std::exception&) {
+            return util::Unexpected{ForestError::MISSING_NODE};
+        }
+    }
+
+    util::Expected<kernel::utreexo::Proof, std::string> Apply(
+        const uint256& block_hash,
+        int height,
+        std::span<const kernel::utreexo::Hash> deletions,
+        std::span<const kernel::utreexo::Hash> additions)
+    {
+        if (height != m_metadata.height + 1 || block_hash.IsNull()) {
+            return util::Unexpected{std::string{"unexpected Forest append height or null block hash"}};
+        }
+        const auto proof{Prove(deletions)};
+        if (!proof) {
+            return util::Unexpected{std::string{"cannot prove Forest deletions: "} +
+                std::string{ForestErrorString(proof.error())}};
+        }
+        try {
+            WorkingState working{*this};
+            const auto modified{working.Modify(deletions, additions)};
+            if (!modified) {
+                return util::Unexpected{std::string{"cannot modify Forest: "} +
+                    std::string{ForestErrorString(modified.error())}};
+            }
+            working.Commit(block_hash, height);
+            return *proof;
+        } catch (const std::exception& e) {
+            const auto loaded{Load()};
+            const std::string suffix{loaded ? "" : "; reload also failed: " + loaded.error()};
+            return util::Unexpected{std::string{"committing Forest update failed: "} +
+                e.what() + suffix};
+        }
+    }
+
+    util::Expected<void, std::string> Rewind(const uint256& expected_block_hash)
+    {
+        if (m_metadata.height < 0 || m_metadata.block_hash != expected_block_hash) {
+            return util::Unexpected{std::string{"unexpected Forest rewind tip"}};
+        }
+        try {
+            UndoRecord undo;
+            if (!m_db->Read(UndoKey(expected_block_hash), undo)) {
+                return util::Unexpected{std::string{"missing Forest undo for "} +
+                    expected_block_hash.ToString()};
+            }
+            if (m_metadata.undo_hashes.empty() ||
+                m_metadata.undo_hashes.back() != expected_block_hash) {
+                return util::Unexpected{std::string{"Forest undo chain does not contain its tip"}};
+            }
+            undo.previous.undo_hashes = m_metadata.undo_hashes;
+            undo.previous.undo_hashes.pop_back();
+
+            CDBBatch batch(*m_db);
+            for (const NodeUndo& entry : undo.nodes) {
+                if (entry.existed) {
+                    batch.Write(NodeKey(entry.id), entry.record);
+                } else {
+                    batch.Erase(NodeKey(entry.id));
+                }
+            }
+            for (const LeafUndo& entry : undo.leaves) {
+                if (entry.existed) {
+                    batch.Write(LeafKey(entry.hash), entry.id);
+                } else {
+                    batch.Erase(LeafKey(entry.hash));
+                }
+            }
+            batch.Write(DB_METADATA, undo.previous);
+            batch.Erase(UndoKey(expected_block_hash));
+            m_db->WriteBatch(batch, /*fSync=*/false);
+            m_node_cache.clear();
+            m_node_lru.clear();
+            SetMetadata(std::move(undo.previous));
+            return {};
+        } catch (const std::exception& e) {
+            const auto loaded{Load()};
+            const std::string suffix{loaded ? "" : "; reload also failed: " + loaded.error()};
+            return util::Unexpected{std::string{"rewinding Forest failed: "} + e.what() + suffix};
+        }
+    }
+
+    util::Expected<void, std::string> PruneUndo(
+        const uint256& committed_block_hash, int committed_height)
+    {
+        if (committed_height < 0) {
+            return util::Unexpected{std::string{"committed Forest height is outside the retained chain"}};
+        }
+        // During a reorg the durable BaseIndex marker can temporarily be
+        // higher than, or on a different branch from, the working Forest.
+        // Nothing is safe to prune until a later commit moves that marker.
+        if (committed_height > m_metadata.height) return {};
+        if (m_metadata.undo_hashes.empty()) {
+            if (committed_height == m_metadata.height &&
+                committed_block_hash == m_metadata.block_hash) return {};
+            return {};
+        }
+
+        const int first_height{m_metadata.height -
+            static_cast<int>(m_metadata.undo_hashes.size()) + 1};
+        if (committed_height >= first_height) {
+            const size_t committed_index{static_cast<size_t>(committed_height - first_height)};
+            if (committed_index >= m_metadata.undo_hashes.size() ||
+                m_metadata.undo_hashes[committed_index] != committed_block_hash) {
+                return {};
+            }
+        } else {
+            return {};
+        }
+
+        const int keep_from{std::max(0, committed_height -
+            static_cast<int>(m_undo_retention) + 1)};
+        if (keep_from <= first_height) return {};
+        const size_t erase_count{std::min(
+            static_cast<size_t>(keep_from - first_height), m_metadata.undo_hashes.size())};
+        if (erase_count == 0) return {};
+
+        try {
+            CDBBatch batch(*m_db);
+            for (size_t i{0}; i < erase_count; ++i) {
+                batch.Erase(UndoKey(m_metadata.undo_hashes[i]));
+            }
+            m_metadata.undo_hashes.erase(
+                m_metadata.undo_hashes.begin(), m_metadata.undo_hashes.begin() + erase_count);
+            batch.Write(DB_METADATA, m_metadata);
+            m_db->WriteBatch(batch, /*fSync=*/false);
+            return {};
+        } catch (const std::exception& e) {
+            const auto loaded{Load()};
+            const std::string suffix{loaded ? "" : "; reload also failed: " + loaded.error()};
+            return util::Unexpected{std::string{"pruning Forest undo failed: "} +
+                e.what() + suffix};
+        }
+    }
+
+    const kernel::utreexo::Stump& GetStump() const { return m_stump; }
+    const uint256& GetBlockHash() const { return m_metadata.block_hash; }
+    int GetHeight() const { return m_metadata.height; }
+    uint64_t NodeCount() const { return m_metadata.node_count; }
+    uint64_t LeafCount() const { return m_metadata.live_leaves; }
+    size_t UndoCount() const { return m_metadata.undo_hashes.size(); }
+    size_t CachedNodeCount() const { return m_node_cache.size(); }
+    size_t NodeCacheCapacity() const { return m_node_cache_capacity; }
+};
+
+ForestStore::ForestStore(const fs::path& path, size_t cache_size, bool memory, bool wipe,
+                         size_t undo_retention)
+    : m_impl{std::make_unique<Impl>(path, cache_size, memory, wipe, undo_retention)}
 {
 }
 
 ForestStore::~ForestStore() = default;
 
-void ForestStore::ClearDirty()
-{
-    m_forest.m_dirty_nodes.clear();
-    m_forest.m_erased_nodes.clear();
-    m_forest.m_dirty_leaves.clear();
-}
+util::Expected<void, std::string> ForestStore::Load() { return m_impl->Load(); }
 
-bool ForestStore::LoadNode(
-    uint64_t id, uint64_t parent_id, std::shared_ptr<Forest::Node>& node, std::string& error)
-{
-    if (id == 0 || m_forest.m_nodes.contains(id)) {
-        error = "duplicate or null Forest node id";
-        return false;
-    }
-
-    NodeRecord record;
-    if (!m_db->Read(NodeKey(id), record)) {
-        error = "missing Forest node " + std::to_string(id);
-        return false;
-    }
-    if (record.parent != parent_id) {
-        error = "invalid parent for Forest node " + std::to_string(id);
-        return false;
-    }
-
-    node = std::make_shared<Forest::Node>();
-    node->id = id;
-    node->hash = record.hash;
-    node->leaf = record.leaf;
-    m_forest.m_nodes.emplace(id, node);
-
-    if (record.leaf) {
-        if (record.left != 0 || record.right != 0 || IsEmpty(record.hash) ||
-            !m_forest.m_leaves.emplace(record.hash, node).second) {
-            error = "invalid or duplicate Forest leaf " + std::to_string(id);
-            return false;
-        }
-        uint64_t leaf_id{0};
-        if (!m_db->Read(LeafKey(record.hash), leaf_id) || leaf_id != id) {
-            error = "invalid Forest leaf lookup for node " + std::to_string(id);
-            return false;
-        }
-        return true;
-    }
-
-    if (IsEmpty(record.hash)) {
-        if (record.left != 0 || record.right != 0 || parent_id != 0) {
-            error = "invalid empty Forest branch " + std::to_string(id);
-            return false;
-        }
-        return true;
-    }
-    if (record.left == 0 || record.right == 0) {
-        error = "incomplete Forest branch " + std::to_string(id);
-        return false;
-    }
-    if (!LoadNode(record.left, id, node->left, error) ||
-        !LoadNode(record.right, id, node->right, error)) {
-        return false;
-    }
-    node->left->parent = node;
-    node->right->parent = node;
-    if (kernel::utreexo::ParentHash(node->left->hash, node->right->hash) != node->hash) {
-        error = "hash mismatch for Forest branch " + std::to_string(id);
-        return false;
-    }
-    return true;
-}
-
-util::Expected<void, std::string> ForestStore::Load()
-{
-    try {
-        uint32_t format{0};
-        const bool have_format{m_db->Read(DB_FORMAT, format)};
-        MetadataRecord metadata;
-        const bool have_metadata{m_db->Read(DB_METADATA, metadata)};
-        if (!have_format && !have_metadata) {
-            m_forest.Clear();
-            m_block_hash.SetNull();
-            m_height = -1;
-            CDBBatch batch(*m_db);
-            batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
-            batch.Write(DB_METADATA, MetadataRecord{});
-            m_db->WriteBatch(batch, /*fSync=*/true);
-            ClearDirty();
-            return {};
-        }
-        if (!have_format || format != FOREST_STORE_FORMAT || !have_metadata) {
-            return util::Unexpected{std::string{"unsupported or incomplete Forest store format"}};
-        }
-        if ((metadata.height < 0) != metadata.block_hash.IsNull()) {
-            return util::Unexpected{std::string{"invalid Forest tip marker"}};
-        }
-        if (metadata.roots.size() != metadata.root_hashes.size()) {
-            return util::Unexpected{std::string{"Forest root id/hash count mismatch"}};
-        }
-
-        m_forest.Clear();
-        m_forest.m_stump.num_leaves = metadata.num_leaves;
-        m_forest.m_stump.roots = metadata.root_hashes;
-        if (const auto valid{m_forest.m_stump.Validate()}; !valid) {
-            return util::Unexpected{std::string{"invalid persisted Forest Stump: "} +
-                                    std::string{kernel::utreexo::ErrorString(valid.error())}};
-        }
-        std::string error;
-        for (size_t i{0}; i < metadata.roots.size(); ++i) {
-            std::shared_ptr<Forest::Node> root;
-            if (!LoadNode(metadata.roots[i], /*parent_id=*/0, root, error)) {
-                return util::Unexpected{std::move(error)};
-            }
-            if (root->hash != metadata.root_hashes[i]) {
-                return util::Unexpected{std::string{"Forest root hash mismatch"}};
-            }
-            m_forest.m_roots.push_back(std::move(root));
-        }
-        if (m_forest.m_roots.size() != static_cast<size_t>(std::popcount(metadata.num_leaves))) {
-            return util::Unexpected{std::string{"Forest root shape mismatch"}};
-        }
-        if (metadata.next_node_id == 0 ||
-            (!m_forest.m_nodes.empty() && metadata.next_node_id <= m_forest.m_nodes.rbegin()->first)) {
-            return util::Unexpected{std::string{"invalid next Forest node id"}};
-        }
-        m_forest.m_next_node_id = metadata.next_node_id;
-        m_block_hash = metadata.block_hash;
-        m_height = metadata.height;
-        ClearDirty();
-        return {};
-    } catch (const std::exception& e) {
-        return util::Unexpected{std::string{"loading Forest store failed: "} + e.what()};
-    }
-}
+const kernel::utreexo::Stump& ForestStore::GetStump() const { return m_impl->GetStump(); }
+const uint256& ForestStore::GetBlockHash() const { return m_impl->GetBlockHash(); }
+int ForestStore::GetHeight() const { return m_impl->GetHeight(); }
+uint64_t ForestStore::NodeCount() const { return m_impl->NodeCount(); }
+uint64_t ForestStore::LeafCount() const { return m_impl->LeafCount(); }
+size_t ForestStore::UndoCount() const { return m_impl->UndoCount(); }
+size_t ForestStore::CachedNodeCount() const { return m_impl->CachedNodeCount(); }
+size_t ForestStore::NodeCacheCapacity() const { return m_impl->NodeCacheCapacity(); }
 
 util::Expected<kernel::utreexo::Proof, ForestError> ForestStore::Prove(
     std::span<const kernel::utreexo::Hash> leaves) const
 {
-    return m_forest.Prove(leaves);
+    return m_impl->Prove(leaves);
 }
 
 util::Expected<kernel::utreexo::Proof, std::string> ForestStore::Apply(
@@ -264,123 +939,18 @@ util::Expected<kernel::utreexo::Proof, std::string> ForestStore::Apply(
     std::span<const kernel::utreexo::Hash> deletions,
     std::span<const kernel::utreexo::Hash> additions)
 {
-    if (height != m_height + 1 || block_hash.IsNull()) {
-        return util::Unexpected{std::string{"unexpected Forest append height or null block hash"}};
-    }
-    const auto proof{m_forest.Prove(deletions)};
-    if (!proof) {
-        return util::Unexpected{std::string{"cannot prove Forest deletions: "} +
-                                std::string{ForestErrorString(proof.error())}};
-    }
-
-    MetadataRecord previous{
-        .block_hash = m_block_hash,
-        .height = m_height,
-        .num_leaves = m_forest.m_stump.num_leaves,
-        .next_node_id = m_forest.m_next_node_id,
-        .roots = {},
-        .root_hashes = m_forest.m_stump.roots,
-    };
-    previous.roots.reserve(m_forest.m_roots.size());
-    for (const auto& root : m_forest.m_roots) previous.roots.push_back(root->id);
-    const auto modified{m_forest.Modify(deletions, additions)};
-    if (!modified) {
-        return util::Unexpected{std::string{"cannot modify Forest: "} +
-                                std::string{ForestErrorString(modified.error())}};
-    }
-
-    try {
-        UndoRecord undo{.previous = previous, .nodes = {}, .leaves = {}};
-        std::set<uint64_t> changed_nodes{m_forest.m_dirty_nodes};
-        changed_nodes.insert(m_forest.m_erased_nodes.begin(), m_forest.m_erased_nodes.end());
-        undo.nodes.reserve(changed_nodes.size());
-        undo.leaves.reserve(m_forest.m_dirty_leaves.size());
-
-        CDBBatch batch(*m_db);
-        for (const uint64_t id : changed_nodes) {
-            NodeRecord old_record;
-            const bool existed{m_db->Read(NodeKey(id), old_record)};
-            undo.nodes.push_back(NodeUndo{.id = id, .existed = existed, .record = old_record});
-            if (const auto node{m_forest.m_nodes.find(id)}; node != m_forest.m_nodes.end()) {
-                const auto parent{node->second->parent.lock()};
-                batch.Write(NodeKey(id), NodeRecord{
-                    .parent = parent ? parent->id : 0,
-                    .left = node->second->left ? node->second->left->id : 0,
-                    .right = node->second->right ? node->second->right->id : 0,
-                    .hash = node->second->hash,
-                    .leaf = node->second->leaf,
-                });
-            } else {
-                batch.Erase(NodeKey(id));
-            }
-        }
-        for (const auto& hash : m_forest.m_dirty_leaves) {
-            uint64_t old_id{0};
-            const bool existed{m_db->Read(LeafKey(hash), old_id)};
-            undo.leaves.push_back(LeafUndo{.hash = hash, .existed = existed, .id = old_id});
-            if (const auto leaf{m_forest.m_leaves.find(hash)}; leaf != m_forest.m_leaves.end()) {
-                batch.Write(LeafKey(hash), leaf->second->id);
-            } else {
-                batch.Erase(LeafKey(hash));
-            }
-        }
-        batch.Write(UndoKey(block_hash), undo);
-        MetadataRecord current{
-            .block_hash = block_hash,
-            .height = height,
-            .num_leaves = m_forest.m_stump.num_leaves,
-            .next_node_id = m_forest.m_next_node_id,
-            .roots = {},
-            .root_hashes = m_forest.m_stump.roots,
-        };
-        current.roots.reserve(m_forest.m_roots.size());
-        for (const auto& root : m_forest.m_roots) current.roots.push_back(root->id);
-        batch.Write(DB_METADATA, current);
-        batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
-        m_db->WriteBatch(batch, /*fSync=*/true);
-        m_block_hash = block_hash;
-        m_height = height;
-        ClearDirty();
-        return *proof;
-    } catch (const std::exception& e) {
-        const auto loaded{Load()};
-        const std::string suffix{loaded ? "" : "; reload also failed: " + loaded.error()};
-        return util::Unexpected{std::string{"committing Forest update failed: "} + e.what() + suffix};
-    }
+    return m_impl->Apply(block_hash, height, deletions, additions);
 }
 
 util::Expected<void, std::string> ForestStore::Rewind(const uint256& expected_block_hash)
 {
-    if (m_height < 0 || m_block_hash != expected_block_hash) {
-        return util::Unexpected{std::string{"unexpected Forest rewind tip"}};
-    }
-    try {
-        UndoRecord undo;
-        if (!m_db->Read(UndoKey(expected_block_hash), undo)) {
-            return util::Unexpected{std::string{"missing Forest undo for "} +
-                                    expected_block_hash.ToString()};
-        }
-        CDBBatch batch(*m_db);
-        for (const NodeUndo& entry : undo.nodes) {
-            if (entry.existed) {
-                batch.Write(NodeKey(entry.id), entry.record);
-            } else {
-                batch.Erase(NodeKey(entry.id));
-            }
-        }
-        for (const LeafUndo& entry : undo.leaves) {
-            if (entry.existed) {
-                batch.Write(LeafKey(entry.hash), entry.id);
-            } else {
-                batch.Erase(LeafKey(entry.hash));
-            }
-        }
-        batch.Write(DB_METADATA, undo.previous);
-        m_db->WriteBatch(batch, /*fSync=*/true);
-        return Load();
-    } catch (const std::exception& e) {
-        return util::Unexpected{std::string{"rewinding Forest failed: "} + e.what()};
-    }
+    return m_impl->Rewind(expected_block_hash);
+}
+
+util::Expected<void, std::string> ForestStore::PruneUndo(
+    const uint256& committed_block_hash, int committed_height)
+{
+    return m_impl->PruneUndo(committed_block_hash, committed_height);
 }
 
 } // namespace node::utreexo

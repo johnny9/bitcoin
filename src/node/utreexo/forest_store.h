@@ -19,8 +19,6 @@
 #include <span>
 #include <string>
 
-class CDBWrapper;
-
 namespace node::utreexo {
 
 /**
@@ -33,27 +31,27 @@ namespace node::utreexo {
 class ForestStore
 {
 private:
-    std::unique_ptr<CDBWrapper> m_db;
-    Forest m_forest;
-    uint256 m_block_hash;
-    int m_height{-1};
-
-    bool LoadNode(uint64_t id, uint64_t parent_id, std::shared_ptr<Forest::Node>& node,
-                  std::string& error);
-    void ClearDirty();
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
 
 public:
-    ForestStore(const fs::path& path, size_t cache_size, bool memory = false, bool wipe = false);
+    static constexpr size_t DEFAULT_UNDO_RETENTION{576};
+
+    ForestStore(const fs::path& path, size_t cache_size, bool memory = false, bool wipe = false,
+                size_t undo_retention = DEFAULT_UNDO_RETENTION);
     ~ForestStore();
 
-    /** Load and validate the complete current Forest from its node records. */
+    /** Load metadata and root records without materializing the Forest. */
     util::Expected<void, std::string> Load();
 
-    const kernel::utreexo::Stump& GetStump() const { return m_forest.GetStump(); }
-    const uint256& GetBlockHash() const { return m_block_hash; }
-    int GetHeight() const { return m_height; }
-    size_t NodeCount() const { return m_forest.NodeCount(); }
-    size_t LeafCount() const { return m_forest.LeafCount(); }
+    const kernel::utreexo::Stump& GetStump() const;
+    const uint256& GetBlockHash() const;
+    int GetHeight() const;
+    uint64_t NodeCount() const;
+    uint64_t LeafCount() const;
+    size_t UndoCount() const;
+    size_t CachedNodeCount() const;
+    size_t NodeCacheCapacity() const;
 
     util::Expected<kernel::utreexo::Proof, ForestError> Prove(
         std::span<const kernel::utreexo::Hash> leaves) const;
@@ -67,6 +65,13 @@ public:
 
     /** Atomically restore the state immediately before the current block. */
     util::Expected<void, std::string> Rewind(const uint256& expected_block_hash);
+
+    /**
+     * Drop undo older than the configured window behind a safely committed
+     * BaseIndex marker. Undo after that marker is always retained.
+     */
+    util::Expected<void, std::string> PruneUndo(
+        const uint256& committed_block_hash, int committed_height);
 };
 
 } // namespace node::utreexo

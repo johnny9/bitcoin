@@ -48,6 +48,9 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert_equal(info["checkpoint_verified"], True)
         assert_equal(info["best_block_height"], node.getblockcount())
         assert_equal(info["best_block_hash"], node.getbestblockhash())
+        assert info["forest"]["nodes"] >= info["forest"]["live_leaves"]
+        assert info["forest"]["cached_nodes"] <= info["forest"]["cache_capacity"]
+        assert info["forest"]["retained_undo"] <= node.getblockcount() + 1
         roots = node.getutreexoroots(node.getblockcount())
         assert_equal(roots["blockhash"], node.getbestblockhash())
         assert_equal(roots["state"], info["state"])
@@ -170,7 +173,16 @@ class UtreexoRPCTest(BitcoinTestFramework):
         retention = node.getutreexoinfo()["proof_retention"]
         self.generate(wallet, retention * 2)
         self.wait_for_index()
+        self.restart_node(0, ["-utreexo=bridge"])
+        self.wait_for_index()
+        assert_equal(node.getutreexoinfo()["forest"]["retained_undo"], retention * 2)
         old_tip = node.getblockcount()
+        assert_raises_rpc_error(
+            -1,
+            "Utreexo proof is unavailable or outside retention",
+            node.getutreexoproof,
+            old_tip - retention * 2,
+        )
         for height in range(old_tip - retention + 1, old_tip + 1):
             assert_equal(node.getutreexoproof(height)["height"], height)
 

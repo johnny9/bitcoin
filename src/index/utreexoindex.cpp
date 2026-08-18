@@ -39,8 +39,9 @@ namespace {
 
 constexpr uint8_t DB_FORMAT{'V'};
 constexpr uint8_t DB_CURRENT{'U'};
+constexpr uint8_t DB_DELTA{'D'};
 constexpr uint8_t DB_PROOF{'P'};
-constexpr uint32_t INDEX_FORMAT{1};
+constexpr uint32_t INDEX_FORMAT{2};
 // Keep a second public retention window so every advertised proof remains
 // available across any reorg Core guarantees to retain block data for.
 constexpr size_t PROOF_STORAGE_WINDOW{UTREEXO_PROOF_RETENTION * 2};
@@ -54,17 +55,27 @@ struct StumpRecord {
 
 struct BlockRecord {
     StumpRecord state;
+
+    SERIALIZE_METHODS(BlockRecord, obj) { READWRITE(obj.state); }
+};
+
+struct DeltaRecord {
+    int height{0};
     std::vector<kernel::utreexo::Hash> deletions;
     std::vector<kernel::utreexo::Hash> additions;
 
-    SERIALIZE_METHODS(BlockRecord, obj) { READWRITE(obj.state, obj.deletions, obj.additions); }
+    SERIALIZE_METHODS(DeltaRecord, obj)
+    {
+        READWRITE(obj.height, obj.deletions, obj.additions);
+    }
 };
 
 struct CurrentRecord {
     uint256 block_hash;
+    int height{-1};
     StumpRecord state;
 
-    SERIALIZE_METHODS(CurrentRecord, obj) { READWRITE(obj.block_hash, obj.state); }
+    SERIALIZE_METHODS(CurrentRecord, obj) { READWRITE(obj.block_hash, obj.height, obj.state); }
 };
 
 struct LeafRecord {
@@ -83,13 +94,18 @@ struct LeafRecord {
 };
 
 struct ProofRecord {
+    int height{0};
     std::vector<uint64_t> targets;
     std::vector<kernel::utreexo::Hash> hashes;
     std::vector<LeafRecord> leaves;
 
-    SERIALIZE_METHODS(ProofRecord, obj) { READWRITE(obj.targets, obj.hashes, obj.leaves); }
+    SERIALIZE_METHODS(ProofRecord, obj)
+    {
+        READWRITE(obj.height, obj.targets, obj.hashes, obj.leaves);
+    }
 };
 
+auto DeltaKey(const uint256& hash) { return std::pair{DB_DELTA, hash}; }
 auto ProofKey(const uint256& hash) { return std::pair{DB_PROOF, hash}; }
 
 StumpRecord ToRecord(const kernel::utreexo::Stump& stump)
@@ -242,10 +258,16 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
 
         BlockRecord entry;
         if (!index_util::LookUpOne(*m_db, interfaces::BlockRef{hash, height}, entry)) {
-            LogError("Cannot read %s block delta at height %d (%s)", GetName(), height, hash.ToString());
+            LogError("Cannot read %s block state at height %d (%s)", GetName(), height, hash.ToString());
             return false;
         }
-        const auto applied{m_forest->Apply(hash, height, entry.deletions, entry.additions)};
+        DeltaRecord delta;
+        if (!m_db->Read(DeltaKey(hash), delta) || delta.height != height) {
+            LogError("Cannot read retained %s recovery delta at height %d (%s); rebuild the index",
+                     GetName(), height, hash.ToString());
+            return false;
+        }
+        const auto applied{m_forest->Apply(hash, height, delta.deletions, delta.additions)};
         if (!applied) {
             LogError("Cannot replay %s block delta at height %d: %s", GetName(), height,
                      applied.error());
@@ -260,6 +282,53 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
     return m_forest->GetHeight() == target_height &&
         ((!block && m_forest->GetBlockHash().IsNull()) ||
          (block && m_forest->GetBlockHash() == block->hash));
+}
+
+bool UtreexoIndex::PruneRecoveryRecords(
+    CDBBatch& batch, const uint256& committed_hash, int committed_height)
+{
+    const int keep_from{std::max(0, committed_height -
+        static_cast<int>(PROOF_STORAGE_WINDOW) + 1)};
+
+    const auto on_committed_branch = [&](const uint256& hash, int height) {
+        if (height < keep_from || height > committed_height) return false;
+        uint256 ancestor;
+        return m_chain->findAncestorByHeight(
+                   committed_hash, height, interfaces::FoundBlock().hash(ancestor)) &&
+            ancestor == hash;
+    };
+
+    std::unique_ptr<CDBIterator> it{m_db->NewIterator()};
+    std::pair<uint8_t, uint256> key;
+    for (it->Seek(DB_DELTA); it->Valid() && it->GetKey(key) && key.first == DB_DELTA;
+         it->Next()) {
+        DeltaRecord record;
+        if (!it->GetValue(record)) {
+            LogError("Cannot read %s recovery delta while pruning", GetName());
+            return false;
+        }
+        // Every record newer than the durable marker may be needed if a crash
+        // restores that marker. At and below it, retain only its bounded
+        // ancestry; stale branches and older history can be removed.
+        if (record.height <= committed_height &&
+            !on_committed_branch(key.second, record.height)) {
+            batch.Erase(key);
+        }
+    }
+
+    for (it->Seek(DB_PROOF); it->Valid() && it->GetKey(key) && key.first == DB_PROOF;
+         it->Next()) {
+        ProofRecord record;
+        if (!it->GetValue(record)) {
+            LogError("Cannot read %s proof while pruning", GetName());
+            return false;
+        }
+        if (record.height <= committed_height &&
+            !on_committed_branch(key.second, record.height)) {
+            batch.Erase(key);
+        }
+    }
+    return true;
 }
 
 bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
@@ -281,6 +350,7 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
     if (block) {
         CurrentRecord current;
         if (!m_db->Read(DB_CURRENT, current) || current.block_hash != block->hash ||
+            current.height != block->height ||
             !Matches(m_forest->GetStump(), current.state)) {
             LogError("Cannot read committed %s state; index may be corrupted", GetName());
             return false;
@@ -290,7 +360,17 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         return false;
     }
 
-    return ValidateCheckpoint(block);
+    if (!ValidateCheckpoint(block)) return false;
+    if (block) {
+        if (const auto pruned{m_forest->PruneUndo(block->hash, block->height)}; !pruned) {
+            LogError("Cannot prune %s Forest recovery data: %s", GetName(), pruned.error());
+            return false;
+        }
+        CDBBatch batch(*m_db);
+        if (!PruneRecoveryRecords(batch, block->hash, block->height)) return false;
+        m_db->WriteBatch(batch);
+    }
+    return true;
 }
 
 bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
@@ -307,6 +387,16 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     } else if (!m_forest->GetBlockHash().IsNull() || m_forest->GetStump().num_leaves != 0) {
         LogError("Cannot append genesis to non-empty %s", GetName());
         return false;
+    }
+
+    CurrentRecord committed;
+    if (m_db->Read(DB_CURRENT, committed)) {
+        if (const auto pruned{m_forest->PruneUndo(committed.block_hash, committed.height)};
+            !pruned) {
+            LogError("Cannot prune %s Forest recovery data before height %d: %s",
+                     GetName(), block.height, pruned.error());
+            return false;
+        }
     }
 
     std::map<uint32_t, uint256> hash_cache;
@@ -329,18 +419,19 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         return false;
     }
 
-    BlockRecord entry{
-        .state = {},
+    DeltaRecord delta_record{
+        .height = block.height,
         .deletions = HashLeaves(delta->deletions),
         .additions = HashLeaves(delta->additions),
     };
-    const auto applied{m_forest->Apply(block.hash, block.height, entry.deletions, entry.additions)};
+    const auto applied{m_forest->Apply(
+        block.hash, block.height, delta_record.deletions, delta_record.additions)};
     if (!applied) {
         LogError("Cannot update %s Forest at height %d: %s", GetName(), block.height,
                  applied.error());
         return false;
     }
-    entry.state = ToRecord(m_forest->GetStump());
+    const BlockRecord entry{.state = ToRecord(m_forest->GetStump())};
 
     if (m_checkpoint) {
         if (block.height == m_checkpoint->height) {
@@ -359,7 +450,9 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     }
 
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
+    m_db->Write(DeltaKey(block.hash), delta_record);
     ProofRecord proof_record{
+        .height = block.height,
         .targets = applied->targets,
         .hashes = applied->hashes,
         .leaves = {},
@@ -368,16 +461,6 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     for (const auto& leaf : delta->deletions) proof_record.leaves.push_back(ToRecord(leaf));
     m_db->Write(ProofKey(block.hash), proof_record);
 
-    if (block.height >= static_cast<int>(PROOF_STORAGE_WINDOW)) {
-        uint256 expired_hash;
-        const int expired_height{block.height - static_cast<int>(PROOF_STORAGE_WINDOW)};
-        if (!m_chain->findAncestorByHeight(
-                block.hash, expired_height, interfaces::FoundBlock().hash(expired_hash))) {
-            LogError("Cannot find expired %s proof at height %d", GetName(), expired_height);
-            return false;
-        }
-        m_db->Erase(ProofKey(expired_hash));
-    }
     return true;
 }
 
@@ -387,9 +470,10 @@ bool UtreexoIndex::CustomCommit(CDBBatch& batch)
     batch.Write(DB_FORMAT, INDEX_FORMAT);
     batch.Write(DB_CURRENT, CurrentRecord{
         .block_hash = m_forest->GetBlockHash(),
+        .height = m_forest->GetHeight(),
         .state = ToRecord(m_forest->GetStump()),
     });
-    return true;
+    return PruneRecoveryRecords(batch, m_forest->GetBlockHash(), m_forest->GetHeight());
 }
 
 bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
@@ -452,6 +536,18 @@ std::optional<UtreexoState> UtreexoIndex::GetCurrentState() const
     };
 }
 
+UtreexoStorageInfo UtreexoIndex::GetStorageInfo() const
+{
+    LOCK(m_mutex);
+    return UtreexoStorageInfo{
+        .nodes = m_forest->NodeCount(),
+        .live_leaves = m_forest->LeafCount(),
+        .cached_nodes = m_forest->CachedNodeCount(),
+        .cache_capacity = m_forest->NodeCacheCapacity(),
+        .retained_undo = m_forest->UndoCount(),
+    };
+}
+
 bool UtreexoIndex::IsCheckpointVerified() const
 {
     LOCK(m_mutex);
@@ -505,7 +601,12 @@ std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
         .targets = std::move(proof_record.targets),
         .hashes = std::move(proof_record.hashes),
     };
-    const auto updated{ToStump(parent_record).Update(deletions, block_record.additions, proof)};
+    DeltaRecord delta_record;
+    if (!m_db->Read(DeltaKey(block_index.GetBlockHash()), delta_record) ||
+        delta_record.height != block_index.nHeight) {
+        return std::nullopt;
+    }
+    const auto updated{ToStump(parent_record).Update(deletions, delta_record.additions, proof)};
     if (!updated || !Matches(*updated, block_record.state)) return std::nullopt;
 
     return UtreexoBlockProof{

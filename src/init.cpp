@@ -562,6 +562,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-txindex", strprintf("Maintain a full transaction index, used by the getrawtransaction rpc call (default: %u)", DEFAULT_TXINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain recent proofs and enable proof RPCs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexocache=<n>", strprintf("Memory budget in MiB for the Utreexo Forest database and bounded node cache (minimum: %d, default: %d)", MIN_UTREEXO_CACHE_MIB, DEFAULT_UTREEXO_CACHE_MIB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index and Forest", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
                  strprintf("Maintain an index of compact filters by block (default: %s, values: %s).", DEFAULT_BLOCKFILTERINDEX, ListBlockFilterTypes()) +
                  " If <type> is not supplied or if <type> = 1, indexes for all known types are enabled.",
@@ -1027,6 +1029,12 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
     if (utreexo_mode != "0" && utreexo_mode != "roots" && utreexo_mode != "bridge") {
         return InitError(strprintf(_("Unknown -utreexo mode '%s'. Supported modes are 0, roots, and bridge."), utreexo_mode));
+    }
+    const int64_t utreexo_cache_mib{args.GetIntArg("-utreexocache", DEFAULT_UTREEXO_CACHE_MIB)};
+    if (utreexo_cache_mib < MIN_UTREEXO_CACHE_MIB ||
+        utreexo_cache_mib > MAX_UTREEXO_CACHE_MIB) {
+        return InitError(strprintf(_("-utreexocache must be between %d and %d MiB"),
+                                   MIN_UTREEXO_CACHE_MIB, MAX_UTREEXO_CACHE_MIB));
     }
 
     // Signal NODE_P2P_V2 if BIP324 v2 transport is enabled.
@@ -1963,9 +1971,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
     if (utreexo_mode == "roots" || utreexo_mode == "bridge") {
+        const size_t utreexo_cache{static_cast<size_t>(
+            args.GetIntArg("-utreexocache", DEFAULT_UTREEXO_CACHE_MIB)) * 1_MiB};
         g_utreexo_index = std::make_unique<UtreexoIndex>(
-            interfaces::MakeChain(node), /*cache_size=*/0, chainman.GetParams().GetChainType(),
-            false, do_reindex,
+            interfaces::MakeChain(node), utreexo_cache, chainman.GetParams().GetChainType(),
+            false, do_reindex || args.GetBoolArg("-reindex-utreexo", false),
             utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS,
             chainman.GetParams().GetConsensus().signet_challenge);
         node.indexes.emplace_back(g_utreexo_index.get());

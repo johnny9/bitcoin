@@ -3,10 +3,12 @@
 // file COPYING or https://opensource.org/license/mit-license.php.
 
 #include <crypto/sha256.h>
+#include <dbwrapper.h>
 #include <kernel/utreexo/hash.h>
 #include <kernel/utreexo/stump.h>
 #include <node/utreexo/forest.h>
 #include <node/utreexo/forest_store.h>
+#include <serialize.h>
 #include <test/util/json.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
@@ -21,12 +23,37 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
+#include <span>
 #include <string>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
 
 namespace {
+
+constexpr uint8_t TEST_DB_METADATA{'M'};
+constexpr uint8_t TEST_DB_NODE{'N'};
+constexpr uint8_t TEST_DB_LEAF{'L'};
+
+struct StoredMetadata {
+    uint256 block_hash;
+    int height{-1};
+    uint64_t num_leaves{0};
+    uint64_t live_leaves{0};
+    uint64_t node_count{0};
+    uint64_t next_node_id{1};
+    std::vector<uint64_t> roots;
+    std::vector<kernel::utreexo::Hash> root_hashes;
+    std::vector<uint256> undo_hashes;
+
+    SERIALIZE_METHODS(StoredMetadata, obj)
+    {
+        READWRITE(obj.block_hash, obj.height, obj.num_leaves, obj.live_leaves,
+                  obj.node_count, obj.next_node_id, obj.roots, obj.root_hashes,
+                  obj.undo_hashes);
+    }
+};
 
 kernel::utreexo::Hash LeafHash(uint8_t value)
 {
@@ -35,10 +62,23 @@ kernel::utreexo::Hash LeafHash(uint8_t value)
     return hash;
 }
 
-uint256 BlockHash(uint8_t value)
+kernel::utreexo::Hash LeafHash64(uint64_t value)
+{
+    std::array<unsigned char, 8> bytes;
+    for (size_t i{0}; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<unsigned char>(value >> (i * 8));
+    }
+    kernel::utreexo::Hash hash;
+    CSHA256().Write(bytes.data(), bytes.size()).Finalize(hash.data());
+    return hash;
+}
+
+uint256 BlockHash(uint64_t value)
 {
     uint256 hash;
-    hash.begin()[0] = value;
+    for (size_t i{0}; i < sizeof(value); ++i) {
+        hash.begin()[i] = static_cast<unsigned char>(value >> (i * 8));
+    }
     return hash;
 }
 
@@ -187,6 +227,183 @@ BOOST_FIXTURE_TEST_CASE(floresta_differential_reopen, BasicTestingSetup)
         BOOST_CHECK(store->GetStump().roots == ParseHashes(test["expected_roots"]));
         ++height;
     }
+}
+
+BOOST_FIXTURE_TEST_CASE(bounded_undo_tracks_committed_marker, BasicTestingSetup)
+{
+    const fs::path path{m_path_root / "bounded_undo_store"};
+    {
+        node::utreexo::ForestStore store{
+            path, 1_MiB, /*memory=*/false, /*wipe=*/true, /*undo_retention=*/3};
+        BOOST_REQUIRE(store.Load().has_value());
+
+        for (int height{0}; height < 6; ++height) {
+            const std::vector<kernel::utreexo::Hash> addition{
+                LeafHash(static_cast<uint8_t>(height + 1))};
+            const auto applied{store.Apply(
+                BlockHash(static_cast<uint8_t>(height + 1)), height, {}, addition)};
+            if (!applied) BOOST_FAIL(applied.error());
+        }
+        BOOST_CHECK_EQUAL(store.UndoCount(), 6U);
+
+        // Undo newer than the committed marker is never pruned. The three-block
+        // committed recovery window starts at height 1, and heights 4 and 5 are
+        // retained because the BaseIndex marker has not reached them yet.
+        const auto first_prune{store.PruneUndo(BlockHash(4), /*committed_height=*/3)};
+        if (!first_prune) BOOST_FAIL(first_prune.error());
+        BOOST_CHECK_EQUAL(store.UndoCount(), 5U);
+
+        const auto second_prune{store.PruneUndo(BlockHash(6), /*committed_height=*/5)};
+        if (!second_prune) BOOST_FAIL(second_prune.error());
+        BOOST_CHECK_EQUAL(store.UndoCount(), 3U);
+    }
+
+    node::utreexo::ForestStore restarted{
+        path, 1_MiB, /*memory=*/false, /*wipe=*/false, /*undo_retention=*/3};
+    BOOST_REQUIRE(restarted.Load().has_value());
+    BOOST_CHECK_EQUAL(restarted.UndoCount(), 3U);
+    for (int height{5}; height >= 3; --height) {
+        const auto rewound{restarted.Rewind(BlockHash(static_cast<uint8_t>(height + 1)))};
+        if (!rewound) BOOST_FAIL(rewound.error());
+    }
+    BOOST_CHECK_EQUAL(restarted.GetHeight(), 2);
+    BOOST_CHECK_EQUAL(restarted.UndoCount(), 0U);
+    // A still-durable marker may temporarily be above this working Forest
+    // during a reorg. It is not an error and cannot authorize pruning.
+    BOOST_REQUIRE(restarted.PruneUndo(BlockHash(6), /*committed_height=*/5).has_value());
+    const std::vector<kernel::utreexo::Hash> replacement_addition{LeafHash(42)};
+    BOOST_REQUIRE(restarted.Apply(BlockHash(42), 3, {}, replacement_addition).has_value());
+    BOOST_REQUIRE(restarted.PruneUndo(
+        BlockHash(4), /*committed_height=*/3).has_value());
+    BOOST_CHECK_EQUAL(restarted.UndoCount(), 1U);
+    BOOST_REQUIRE(restarted.Rewind(BlockHash(42)).has_value());
+    BOOST_CHECK(!restarted.Rewind(BlockHash(3)).has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(bounded_cache_randomized_differential, BasicTestingSetup)
+{
+    const fs::path path{m_path_root / "bounded_cache_store"};
+    // Half of this budget is assigned to the node cache, so only two
+    // conservatively budgeted cache entries can be resident at once.
+    constexpr size_t CACHE_BYTES{1024};
+    node::utreexo::Forest oracle;
+    std::vector<kernel::utreexo::Hash> live;
+    uint64_t next_leaf{1};
+    auto store{std::make_unique<node::utreexo::ForestStore>(
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/true)};
+    BOOST_REQUIRE(store->Load().has_value());
+    BOOST_REQUIRE_EQUAL(store->NodeCacheCapacity(), 2U);
+
+    for (int height{0}; height < 300; ++height) {
+        std::vector<kernel::utreexo::Hash> deletions;
+        if (live.size() > 8) {
+            std::set<size_t> indexes{
+                static_cast<size_t>(height) % live.size(),
+                (static_cast<size_t>(height) * 7 + 3) % live.size(),
+                live.size() - 1,
+            };
+            for (const size_t index : indexes) deletions.push_back(live[index]);
+        }
+        std::vector<kernel::utreexo::Hash> additions;
+        for (int i{0}; i < 1 + height % 5; ++i) additions.push_back(LeafHash64(next_leaf++));
+
+        const auto expected_proof{oracle.Prove(deletions)};
+        BOOST_REQUIRE(expected_proof.has_value());
+        const auto applied{store->Apply(
+            BlockHash(static_cast<uint64_t>(height + 1)), height, deletions, additions)};
+        if (!applied) BOOST_FAIL(applied.error());
+        BOOST_CHECK(*applied == *expected_proof);
+        BOOST_REQUIRE(oracle.Modify(deletions, additions).has_value());
+        BOOST_CHECK(store->GetStump() == oracle.GetStump());
+        BOOST_CHECK_LE(store->CachedNodeCount(), store->NodeCacheCapacity());
+
+        for (const auto& hash : deletions) {
+            const auto found{std::ranges::find(live, hash)};
+            BOOST_REQUIRE(found != live.end());
+            live.erase(found);
+        }
+        live.insert(live.end(), additions.begin(), additions.end());
+        BOOST_CHECK_EQUAL(store->LeafCount(), live.size());
+
+        if (!live.empty() && height % 11 == 0) {
+            std::vector<kernel::utreexo::Hash> requested{live.front()};
+            if (live.size() > 1) requested.push_back(live.back());
+            const auto disk_proof{store->Prove(requested)};
+            const auto memory_proof{oracle.Prove(requested)};
+            BOOST_REQUIRE(disk_proof.has_value());
+            BOOST_REQUIRE(memory_proof.has_value());
+            BOOST_CHECK(*disk_proof == *memory_proof);
+        }
+
+        if (height % 37 == 36) {
+            const auto expected_stump{oracle.GetStump()};
+            const uint64_t expected_nodes{store->NodeCount()};
+            store.reset();
+            store = std::make_unique<node::utreexo::ForestStore>(path, CACHE_BYTES);
+            const auto loaded{store->Load()};
+            if (!loaded) BOOST_FAIL(loaded.error());
+            BOOST_CHECK(store->GetStump() == expected_stump);
+            BOOST_CHECK_EQUAL(store->NodeCount(), expected_nodes);
+            BOOST_CHECK_LE(store->CachedNodeCount(), store->NodeCacheCapacity());
+        }
+    }
+
+    BOOST_CHECK_GT(store->NodeCount(), store->CachedNodeCount());
+    BOOST_CHECK_LE(store->CachedNodeCount(), 2U);
+}
+
+BOOST_FIXTURE_TEST_CASE(corruption_fails_closed, BasicTestingSetup)
+{
+    const fs::path root_path{m_path_root / "corrupt_root_store"};
+    const std::vector<kernel::utreexo::Hash> leaves{
+        LeafHash64(1), LeafHash64(2), LeafHash64(3), LeafHash64(4)};
+    {
+        node::utreexo::ForestStore store{
+            root_path, 1_MiB, /*memory=*/false, /*wipe=*/true};
+        BOOST_REQUIRE(store.Load().has_value());
+        BOOST_REQUIRE(store.Apply(BlockHash(1), 0, {}, leaves).has_value());
+    }
+    {
+        CDBWrapper db{DBParams{
+            .path = root_path,
+            .cache_bytes = 1_MiB,
+            .memory_only = false,
+            .wipe_data = false,
+            .obfuscate = false,
+        }};
+        StoredMetadata metadata;
+        BOOST_REQUIRE(db.Read(TEST_DB_METADATA, metadata));
+        BOOST_REQUIRE(!metadata.roots.empty());
+        db.Erase(std::pair{TEST_DB_NODE, metadata.roots.front()}, /*fSync=*/true);
+    }
+    node::utreexo::ForestStore corrupt_root{root_path, 1_MiB};
+    BOOST_CHECK(!corrupt_root.Load().has_value());
+
+    const fs::path leaf_path{m_path_root / "corrupt_leaf_store"};
+    {
+        node::utreexo::ForestStore store{
+            leaf_path, 1_MiB, /*memory=*/false, /*wipe=*/true};
+        BOOST_REQUIRE(store.Load().has_value());
+        BOOST_REQUIRE(store.Apply(BlockHash(1), 0, {}, leaves).has_value());
+    }
+    {
+        CDBWrapper db{DBParams{
+            .path = leaf_path,
+            .cache_bytes = 1_MiB,
+            .memory_only = false,
+            .wipe_data = false,
+            .obfuscate = false,
+        }};
+        uint64_t leaf_id{0};
+        BOOST_REQUIRE(db.Read(std::pair{TEST_DB_LEAF, leaves.front()}, leaf_id));
+        db.Erase(std::pair{TEST_DB_NODE, leaf_id}, /*fSync=*/true);
+    }
+    node::utreexo::ForestStore corrupt_leaf{leaf_path, 1_MiB};
+    BOOST_REQUIRE(corrupt_leaf.Load().has_value());
+    const auto proof{corrupt_leaf.Prove(std::span{leaves}.first(1))};
+    BOOST_REQUIRE(!proof.has_value());
+    BOOST_CHECK_EQUAL(static_cast<int>(proof.error()),
+                      static_cast<int>(node::utreexo::ForestError::MISSING_NODE));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -53,6 +53,14 @@ class UtreexoIndexTest(BitcoinTestFramework):
             extra_args=["-utreexo=invalid"],
             expected_msg="Error: Unknown -utreexo mode 'invalid'. Supported modes are 0, roots, and bridge.",
         )
+        node.assert_start_raises_init_error(
+            extra_args=["-utreexo=roots", "-utreexocache=3"],
+            expected_msg="Error: -utreexocache must be between 4 and 16384 MiB",
+        )
+
+        self.log.info("Rebuild only the Utreexo index from retained block and undo data")
+        self.start_node(0, ["-utreexo=roots", "-utreexocache=4", "-reindex-utreexo"])
+        self.wait_for_index()
 
 
 if __name__ == "__main__":

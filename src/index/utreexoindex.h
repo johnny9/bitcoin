@@ -27,9 +27,13 @@
 #include <vector>
 
 class CBlockIndex;
+class CDBBatch;
 
 inline constexpr const char* DEFAULT_UTREEXO_MODE{"0"};
 inline constexpr size_t UTREEXO_PROOF_RETENTION{288};
+inline constexpr int64_t DEFAULT_UTREEXO_CACHE_MIB{512};
+inline constexpr int64_t MIN_UTREEXO_CACHE_MIB{4};
+inline constexpr int64_t MAX_UTREEXO_CACHE_MIB{16384};
 
 enum class UtreexoMode {
     ROOTS,
@@ -59,6 +63,14 @@ struct UtreexoTxProof {
     std::vector<std::optional<kernel::utreexo::LeafData>> inputs;
 };
 
+struct UtreexoStorageInfo {
+    uint64_t nodes{0};
+    uint64_t live_leaves{0};
+    size_t cached_nodes{0};
+    size_t cache_capacity{0};
+    size_t retained_undo{0};
+};
+
 /**
  * Index validated blocks into the Utreexo accumulator and retain the Stump at
  * every indexed block. Bridge mode additionally exposes current and retained
@@ -75,6 +87,8 @@ private:
     bool m_checkpoint_verified GUARDED_BY(m_mutex){false};
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
+    bool PruneRecoveryRecords(CDBBatch& batch, const uint256& committed_hash,
+                              int committed_height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool AllowPrune() const override { return true; }
@@ -100,6 +114,7 @@ public:
     const std::optional<kernel::utreexo::Checkpoint>& GetCheckpoint() const { return m_checkpoint; }
     std::optional<uint256> GetCurrentBlockHash() const;
     std::optional<UtreexoState> GetCurrentState() const;
+    UtreexoStorageInfo GetStorageInfo() const;
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;
     std::optional<UtreexoBlockProof> LookUpProof(const CBlockIndex& block_index) const;
     util::Expected<UtreexoTxProof, std::string> ProveTransaction(const CTransaction& tx) const;

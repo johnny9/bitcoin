@@ -121,23 +121,29 @@ the canonical fixed 63-row wire space. It exposes no proof service yet; "root-on
 index capability, not an ability to update from a Stump alone.
 
 On first initialization the Forest is empty. Genesis records the empty Stump, and subsequent
-blocks are processed sequentially. The index database stores an immutable record for every block
-containing the block's deletion hashes, addition hashes, resulting leaf count, and roots. These
-records use Core's internal database serialization: fixed-width little-endian leaf counts,
-CompactSize vector counts, and raw 32-byte hashes. They are not a P2P or cross-client format.
+blocks are processed sequentially. The index database stores the resulting leaf count and roots
+at every height. Deletion and addition hashes are separate recovery records and are retained only
+within the bounded recovery window around the durable `BaseIndex` marker. These records use Core's
+internal database serialization and are not a P2P or cross-client format.
 
 The current Forest is persisted in a separate LevelDB. Every live node has a stable numeric ID and
 a record containing its hash, parent, children, and leaf flag. A second keyspace maps each live
-leaf hash to its node ID. Metadata records the Forest block hash, height, `NumLeaves`, root node
-IDs, root hashes, and next node ID. Startup reconstructs the pointer topology from those records
-and validates parent links, leaf lookups, branch hashes, root hashes, root shape, and Stump shape.
-The current implementation keeps that reconstructed topology in memory after loading; replacing
-it with a bounded node cache is a later performance optimization and does not change the format.
+leaf hash to its node ID. Metadata records the Forest block hash, height, `NumLeaves`, live-leaf
+and node counts, root node IDs, root hashes, and next node ID. Operations walk these ID-linked
+records directly. Startup reads and validates only metadata, the Stump, and at most 64 root
+records; it does not reconstruct the complete topology in memory.
+
+`-utreexocache=<MiB>` bounds memory used by the Forest database and its node cache (512 MiB by
+default). Half is assigned to LevelDB and half to a least-recently-used node cache. Cache eviction
+does not affect correctness or persistence; it trades additional random reads for lower RAM use.
+`getutreexoinfo` reports persisted node and leaf counts plus current and maximum cached-node counts.
 
 Each block update records the prior values of every changed node and leaf key. The changed keys,
-per-block undo, and new Forest metadata are written in one synchronous LevelDB batch, using
-LevelDB's WAL and atomic batch semantics. Reorgs restore the exact prior records instead of
-replaying from genesis.
+per-block undo, and new Forest metadata are written in one LevelDB WAL batch, using atomic batch
+semantics. Reorgs restore the exact prior records instead of replaying from genesis. Undo and
+block-delta recovery data are limited to 576 blocks behind the durable marker. Every update newer
+than that marker is retained even when this temporarily exceeds 576 records, because it may be
+needed after an unclean shutdown.
 
 The Forest database and `BaseIndex` database intentionally use separate atomic batches. Their
 block hashes form a shared commit identity. On normal startup they match and no replay is needed.
@@ -145,7 +151,27 @@ If a crash leaves the Forest ahead of the committed `BaseIndex` locator, startup
 Utreexo undo. If the Forest is behind, startup replays only missing immutable block records. A
 format version and the committed `(block hash, Stump)` marker remain in the same batch as the
 `BaseIndex` best-block locator, so reconciliation finishes by checking both stores describe the
-same committed state.
+same committed state. Recovery beyond the retained window fails closed and requires
+`-reindex-utreexo`; proof serving never starts from a partially reconciled Forest.
+
+## Mainnet test operation
+
+A first mainnet build requires an unpruned block store with block undo data back to genesis. Start
+the node with, for example:
+
+```sh
+bitcoind -utreexo=bridge -utreexocache=1024
+```
+
+The index follows the validated chainstate, including the background validated chain when an
+AssumeUTXO snapshot is active. Existing Core block and undo files are read locally; Bitcoin blocks
+are not downloaded a second time. Until the mainnet compatibility checkpoint is reached and its
+block hash, `NumLeaves`, and ordered roots match, `serving` remains false. Monitor progress with
+`getindexinfo` and Forest/cache status with `getutreexoinfo`.
+
+The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
+restart once with `-reindex-utreexo` to wipe only this index and rebuild it from Core's retained
+blocks. Do not use that option when the required historical block or undo files have been pruned.
 
 ## Bridge mode and RPC compatibility
 
