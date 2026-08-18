@@ -955,7 +955,9 @@ const std::array<std::string, BIP324_SHORTIDS_IMPLEMENTED> V2_MESSAGE_IDS = {
     NetMsgType::UPROOF,
     NetMsgType::GETUPROOF,
     "", // Unimplemented message type 31
-    "", "", "", "", // Unimplemented message types 32-35
+    "", "", // Unimplemented message types 32-33
+    NetMsgType::UTREEXOTX,
+    "", // Unimplemented message type 35
     "",  // Unimplemented message type 36
     NetMsgType::FEATURE,
 };

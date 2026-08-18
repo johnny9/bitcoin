@@ -154,11 +154,19 @@ BOOST_FIXTURE_TEST_CASE(persist_prove_and_rewind, BasicTestingSetup)
 
         const auto live_proof{store.Prove(std::array{leaves[2], additions[0]})};
         BOOST_REQUIRE(live_proof.has_value());
+        const auto live_targets{store.GetLeafPositions(std::array{leaves[2], additions[0]})};
+        BOOST_REQUIRE(live_targets.has_value());
+        BOOST_CHECK(*live_targets == live_proof->targets);
         BOOST_REQUIRE(store.GetStump().Verify(std::array{leaves[2], additions[0]}, *live_proof).has_value());
         const auto missing_proof{
             store.Prove(std::array<kernel::utreexo::Hash, 1>{leaves[1]})};
         BOOST_REQUIRE(!missing_proof.has_value());
         BOOST_CHECK_EQUAL(static_cast<int>(missing_proof.error()),
+                          static_cast<int>(node::utreexo::ForestError::MISSING_LEAF));
+        const auto missing_target{
+            store.GetLeafPositions(std::array<kernel::utreexo::Hash, 1>{leaves[1]})};
+        BOOST_REQUIRE(!missing_target.has_value());
+        BOOST_CHECK_EQUAL(static_cast<int>(missing_target.error()),
                           static_cast<int>(node::utreexo::ForestError::MISSING_LEAF));
 
         BOOST_REQUIRE(!store.Rewind(replacement_hash).has_value());

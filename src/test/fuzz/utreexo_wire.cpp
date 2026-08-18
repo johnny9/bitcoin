@@ -52,4 +52,30 @@ FUZZ_TARGET(utreexo_wire)
         assert(roundtrip.empty());
     } catch (const std::ios_base::failure&) {
     }
+
+    try {
+        DataStream encoded{std::span<const uint8_t>{buffer.data(), buffer.size()}};
+        node::utreexo::TxProofMessage message;
+        encoded >> message;
+
+        DataStream roundtrip;
+        roundtrip << message;
+        node::utreexo::TxProofMessage decoded;
+        roundtrip >> decoded;
+        assert(decoded.IsValid());
+        assert(decoded.proof == message.proof);
+        assert(CTransaction{decoded.transaction}.GetWitnessHash() ==
+               CTransaction{message.transaction}.GetWitnessHash());
+        assert(decoded.inputs.size() == message.inputs.size());
+        for (size_t index{0}; index < message.inputs.size(); ++index) {
+            assert(decoded.inputs[index].has_value() == message.inputs[index].has_value());
+            if (!message.inputs[index]) continue;
+            assert(decoded.inputs[index]->header_code == message.inputs[index]->header_code);
+            assert(decoded.inputs[index]->amount == message.inputs[index]->amount);
+            assert(decoded.inputs[index]->script_kind == message.inputs[index]->script_kind);
+            assert(decoded.inputs[index]->script_pub_key == message.inputs[index]->script_pub_key);
+        }
+        assert(roundtrip.empty());
+    } catch (const std::ios_base::failure&) {
+    }
 }

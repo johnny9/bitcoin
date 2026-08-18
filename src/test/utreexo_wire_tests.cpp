@@ -6,6 +6,8 @@
 
 #include <kernel/utreexo/hash.h>
 #include <node/utreexo/wire.h>
+#include <primitives/transaction.h>
+#include <protocol.h>
 #include <script/script.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
@@ -14,10 +16,30 @@
 #include <array>
 #include <cstdint>
 #include <ios>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
 BOOST_FIXTURE_TEST_SUITE(utreexo_wire_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(transaction_inventory_types)
+{
+    const uint256 hash{uint256::ONE};
+    const CInv proof_hash{MSG_UTREEXO_PROOF_HASH, hash};
+    const CInv transaction{MSG_UTREEXO_TX, hash};
+    const CInv witness_transaction{MSG_WITNESS_UTREEXO_TX, hash};
+
+    BOOST_CHECK(proof_hash.IsMsgUtreexoProofHash());
+    BOOST_CHECK(!proof_hash.IsGenTxMsg());
+    BOOST_CHECK_EQUAL(proof_hash.GetMessageType(), "utreexoproofhash");
+    BOOST_CHECK(transaction.IsMsgUtreexoTx());
+    BOOST_CHECK(witness_transaction.IsMsgUtreexoTx());
+    BOOST_CHECK(transaction.IsGenTxMsg());
+    BOOST_CHECK(witness_transaction.IsGenTxMsg());
+    BOOST_CHECK_EQUAL(transaction.GetMessageType(), NetMsgType::UTREEXOTX);
+    BOOST_CHECK_EQUAL(witness_transaction.GetMessageType(), NetMsgType::UTREEXOTX);
+}
 
 BOOST_AUTO_TEST_CASE(proof_request_full_vector)
 {
@@ -126,6 +148,76 @@ BOOST_AUTO_TEST_CASE(reject_unknown_compact_script_kind)
     encoded << uint32_t{0} << uint64_t{0} << uint8_t{5};
     node::utreexo::CompactLeafData decoded;
     BOOST_CHECK_THROW(encoded >> decoded, std::ios_base::failure);
+}
+
+BOOST_AUTO_TEST_CASE(position_inventory_roundtrip)
+{
+    const std::vector<uint64_t> positions{0, 1, 252, uint64_t{1} << 63, 99};
+    const std::vector<uint256> packed{node::utreexo::PackPositions(positions)};
+    BOOST_REQUIRE_EQUAL(packed.size(), 2U);
+    BOOST_CHECK_EQUAL(HexStr(packed[0]),
+        "00000000000000000100000000000000fc000000000000000000000000000080");
+    BOOST_CHECK_EQUAL(HexStr(packed[1]),
+        "6300000000000000ffffffffffffffffffffffffffffffffffffffffffffffff");
+    const auto unpacked{node::utreexo::UnpackPositions(packed)};
+    BOOST_REQUIRE(unpacked.has_value());
+    BOOST_CHECK(*unpacked == positions);
+
+    uint256 noncanonical;
+    WriteLE64(noncanonical.begin(), std::numeric_limits<uint64_t>::max());
+    WriteLE64(noncanonical.begin() + 8, 1);
+    BOOST_CHECK(!node::utreexo::UnpackPositions(std::array{noncanonical}).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(transaction_proof_roundtrip)
+{
+    CMutableTransaction transaction;
+    transaction.version = 2;
+    transaction.vin = {
+        CTxIn{COutPoint{Txid::FromUint256(uint256::ONE), 2}, CScript{} << OP_TRUE, 3},
+        CTxIn{COutPoint{Txid::FromUint256(uint256::ZERO), 7}, CScript{}, 4},
+    };
+    transaction.vin[1].scriptWitness.stack = {{0xaa, 0xbb}};
+    transaction.vout = {CTxOut{5, CScript{} << OP_TRUE}};
+    transaction.nLockTime = 6;
+
+    kernel::utreexo::Hash hash;
+    hash.fill(0x11);
+    const node::utreexo::TxProofMessage message{
+        .transaction = transaction,
+        .proof = {.targets = {9}, .hashes = {hash}},
+        .inputs = {
+            node::utreexo::CompactLeafData{
+                .header_code = 5,
+                .amount = 8,
+                .script_kind = node::utreexo::ScriptPubKeyKind::OTHER,
+                .script_pub_key = CScript{} << OP_TRUE,
+            },
+            std::nullopt,
+        },
+    };
+    BOOST_REQUIRE(message.IsValid());
+
+    DataStream encoded;
+    encoded << message;
+    node::utreexo::TxProofMessage decoded;
+    encoded >> decoded;
+    BOOST_CHECK(encoded.empty());
+    BOOST_CHECK(decoded.IsValid());
+    BOOST_CHECK(decoded.proof == message.proof);
+    BOOST_CHECK(CTransaction{decoded.transaction}.GetWitnessHash() ==
+                CTransaction{transaction}.GetWitnessHash());
+    BOOST_REQUIRE_EQUAL(decoded.inputs.size(), 2U);
+    BOOST_REQUIRE(decoded.inputs[0]);
+    BOOST_CHECK_EQUAL(decoded.inputs[0]->header_code, 5U);
+    BOOST_CHECK_EQUAL(decoded.inputs[0]->amount, 8U);
+    BOOST_CHECK(decoded.inputs[0]->script_pub_key == (CScript{} << OP_TRUE));
+    BOOST_CHECK(!decoded.inputs[1]);
+
+    node::utreexo::TxProofMessage invalid{message};
+    invalid.inputs.pop_back();
+    DataStream rejected;
+    BOOST_CHECK_THROW(rejected << invalid, std::ios_base::failure);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

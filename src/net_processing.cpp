@@ -24,6 +24,7 @@
 #include <index/blockfilterindex.h>
 #include <index/utreexoindex.h>
 #include <kernel/types.h>
+#include <kernel/utreexo/stump.h>
 #include <logging.h>
 #include <merkleblock.h>
 #include <net.h>
@@ -212,6 +213,56 @@ static constexpr auto PRIVATE_BROADCAST_MAX_CONNECTION_LIFETIME{3min};
 
 // Internal stuff
 namespace {
+
+util::Expected<node::utreexo::TxProofMessage, std::string> BuildUtreexoTxMessage(
+    const CTransaction& transaction, const UtreexoTxProof& tx_proof,
+    std::span<const uint64_t> requested_positions)
+{
+    node::utreexo::TxProofMessage response;
+    response.transaction = CMutableTransaction{transaction};
+    response.proof.targets = tx_proof.proof.targets;
+    response.inputs.reserve(tx_proof.inputs.size());
+    for (const auto& input : tx_proof.inputs) {
+        if (input) {
+            response.inputs.emplace_back(node::utreexo::CompactLeafData::FromLeaf(*input));
+        } else {
+            response.inputs.emplace_back(std::nullopt);
+        }
+    }
+
+    // The requester sends exactly the proof positions absent from its local
+    // Pollard. An empty list therefore means that it already has every sibling
+    // hash, matching utreexod's GenerateUDataPartial semantics.
+    if (!requested_positions.empty()) {
+        const auto positions{kernel::utreexo::GetProofPositions(
+            tx_proof.proof.targets, tx_proof.state.num_leaves)};
+        if (!positions || positions->size() != tx_proof.proof.hashes.size()) {
+            return util::Unexpected{std::string{"cannot derive Utreexo transaction proof positions"}};
+        }
+        std::map<uint64_t, kernel::utreexo::Hash> available;
+        for (size_t index{0}; index < positions->size(); ++index) {
+            available.emplace((*positions)[index], tx_proof.proof.hashes[index]);
+        }
+        std::set<uint64_t> unique;
+        response.proof.hashes.reserve(requested_positions.size());
+        for (const uint64_t position : requested_positions) {
+            if (!unique.insert(position).second) {
+                return util::Unexpected{std::string{"duplicate requested Utreexo proof position"}};
+            }
+            const auto hash{available.find(position)};
+            if (hash == available.end()) {
+                return util::Unexpected{std::string{"requested Utreexo proof position is unavailable"}};
+            }
+            response.proof.hashes.push_back(hash->second);
+        }
+    }
+
+    if (!response.IsValid()) {
+        return util::Unexpected{std::string{"invalid generated Utreexo transaction proof"}};
+    }
+    return response;
+}
+
 /** Blocks that are in flight, and that are in the queue to be downloaded. */
 struct QueuedBlock {
     /** BlockIndex. We must have this since we only request blocks when we've already validated the header. */
@@ -2782,13 +2833,29 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
     // Process as many TX items from the front of the getdata queue as
     // possible, since they're common and it's efficient to batch process
     // them.
-    while (it != peer.m_getdata_requests.end() && it->IsGenTxMsg()) {
+    while (it != peer.m_getdata_requests.end() &&
+           (it->IsGenTxMsg() || it->IsMsgUtreexoProofHash())) {
         if (interruptMsgProc) return;
         // The send buffer provides backpressure. If there's no space in
         // the buffer, pause processing until the next call.
         if (pfrom.fPauseSend) break;
 
-        const CInv &inv = *it++;
+        // Position vectors have meaning only immediately after a Utreexo
+        // transaction request. Ignore standalone vectors as required by the
+        // experimental protocol.
+        if (it->IsMsgUtreexoProofHash()) {
+            ++it;
+            continue;
+        }
+
+        const CInv inv{*it++};
+        std::vector<uint256> packed_positions;
+        if (inv.IsMsgUtreexoTx()) {
+            while (it != peer.m_getdata_requests.end() && it->IsMsgUtreexoProofHash()) {
+                packed_positions.push_back(it->hash);
+                ++it;
+            }
+        }
 
         if (tx_relay == nullptr) {
             // Ignore GETDATA requests for transactions from block-relay-only
@@ -2797,6 +2864,66 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
         }
 
         if (auto tx{FindTxForGetData(*tx_relay, ToGenTxid(inv))}) {
+            if (inv.IsMsgUtreexoTx()) {
+                if (!(peer.m_their_services & NODE_UTREEXO) || !g_utreexo_index ||
+                    !g_utreexo_index->CanServeProofs()) {
+                    if (g_utreexo_index) g_utreexo_index->RecordProofUnavailable();
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+
+                peer.m_utreexo_proof_bucket.increment(NodeClock::now());
+                if (peer.m_utreexo_proof_bucket.value() < 1.0) {
+                    g_utreexo_index->RecordProofRateLimited();
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+                peer.m_utreexo_proof_bucket.decrement();
+
+                const auto requested_positions{node::utreexo::UnpackPositions(packed_positions)};
+                if (!requested_positions) {
+                    g_utreexo_index->RecordProofUnavailable();
+                    LogDebug(BCLog::NET, "Invalid Utreexo transaction proof positions, peer=%d",
+                             pfrom.GetId());
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+
+                const auto proof_start{SteadyClock::now()};
+                const auto tx_proof{g_utreexo_index->ProveTransaction(*tx)};
+                if (!tx_proof) {
+                    g_utreexo_index->RecordProofUnavailable();
+                    LogDebug(BCLog::NET, "Cannot prove Utreexo transaction %s: %s, peer=%d",
+                             tx->GetHash().ToString(), tx_proof.error(), pfrom.GetId());
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+                const auto response{BuildUtreexoTxMessage(*tx, *tx_proof, *requested_positions)};
+                if (!response) {
+                    g_utreexo_index->RecordProofUnavailable();
+                    LogDebug(BCLog::NET, "Cannot build Utreexo transaction %s: %s, peer=%d",
+                             tx->GetHash().ToString(), response.error(), pfrom.GetId());
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+                const uint64_t response_size{GetSerializeSize(*response)};
+                if (response_size > node::utreexo::MAX_PROOF_MESSAGE_SIZE) {
+                    g_utreexo_index->RecordProofUnavailable();
+                    LogWarning("Utreexo transaction %s is too large to serve (%u bytes)",
+                               tx->GetHash().ToString(), response_size);
+                    vNotFound.push_back(inv);
+                    continue;
+                }
+                MakeAndPushMessage(pfrom, NetMsgType::UTREEXOTX, *response);
+                const uint64_t proof_us{static_cast<uint64_t>(std::max<int64_t>(0,
+                    Ticks<std::chrono::microseconds>(SteadyClock::now() - proof_start)))};
+                g_utreexo_index->RecordProofServed(response_size, proof_us);
+                m_mempool.RemoveUnbroadcastTx(tx->GetHash());
+                LogDebug(BCLog::NET, "Served Utreexo transaction %s (%u bytes), peer=%d",
+                         tx->GetHash().ToString(), response_size, pfrom.GetId());
+                continue;
+            }
+
             // WTX and WITNESS_TX imply we serialize with witness
             const auto maybe_with_witness = (inv.IsMsgTx() ? TX_NO_WITNESS : TX_WITH_WITNESS);
             MakeAndPushMessage(pfrom, NetMsgType::TX, maybe_with_witness(*tx));
@@ -6400,6 +6527,50 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             peer.m_blocks_for_inv_relay.clear();
         }
 
+        const bool announce_utreexo_positions{
+            (peer.m_their_services & NODE_UTREEXO) && g_utreexo_index &&
+            g_utreexo_index->IsBridge()};
+        const auto transaction_inventory = [&](const CTransactionRef& tx) {
+            std::vector<CInv> inventory;
+            if (!announce_utreexo_positions) {
+                inventory.emplace_back(peer.m_wtxid_relay ? MSG_WTX : MSG_TX,
+                                       peer.m_wtxid_relay ? tx->GetWitnessHash().ToUint256() :
+                                                           tx->GetHash().ToUint256());
+                return inventory;
+            }
+
+            // Keep the leading announcement a standard txid inventory item so
+            // peers without a utreexotx decoder still relay the transaction.
+            // Compact peers use the appended leaf targets to request only the
+            // sibling positions absent from their proof cache.
+            inventory.emplace_back(MSG_TX, tx->GetHash().ToUint256());
+            const auto targets{g_utreexo_index->ProveTransaction(
+                *tx, /*include_proof_hashes=*/false, /*try_forest_lock=*/true)};
+            if (!targets) {
+                LogDebug(BCLog::NET,
+                         "Cannot announce Utreexo positions for transaction %s: %s, peer=%d",
+                         tx->GetHash().ToString(), targets.error(), node.GetId());
+                inventory.clear();
+                return inventory;
+            }
+            for (const uint256& packed : node::utreexo::PackPositions(targets->proof.targets)) {
+                inventory.emplace_back(MSG_UTREEXO_PROOF_HASH, packed);
+            }
+            return inventory;
+        };
+        const auto append_transaction_inventory = [&](const CTransactionRef& tx) {
+            std::vector<CInv> inventory{transaction_inventory(tx)};
+            if (inventory.empty()) return std::optional<uint256>{};
+            Assume(inventory.size() <= MAX_INV_SZ);
+            if (!vInv.empty() && vInv.size() + inventory.size() > MAX_INV_SZ) {
+                MakeAndPushMessage(node, NetMsgType::INV, vInv);
+                vInv.clear();
+            }
+            const uint256 announced_hash{inventory.front().hash};
+            vInv.insert(vInv.end(), inventory.begin(), inventory.end());
+            return std::optional<uint256>{announced_hash};
+        };
+
         if (auto tx_relay = peer.GetTxRelay(); tx_relay != nullptr) {
                 LOCK(tx_relay->m_tx_inventory_mutex);
                 // Check whether periodic sends should happen
@@ -6435,12 +6606,6 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     LOCK(tx_relay->m_bloom_filter_mutex);
 
                     for (const auto& txinfo : vtxinfo) {
-                        const Txid& txid{txinfo.tx->GetHash()};
-                        const Wtxid& wtxid{txinfo.tx->GetWitnessHash()};
-                        const auto inv = peer.m_wtxid_relay ?
-                                             CInv{MSG_WTX, wtxid.ToUint256()} :
-                                             CInv{MSG_TX, txid.ToUint256()};
-
                         // Don't send transactions that peers will not put into their mempool
                         if (txinfo.fee < filterrate.GetFee(txinfo.vsize)) {
                             continue;
@@ -6448,11 +6613,9 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         if (tx_relay->m_bloom_filter) {
                             if (!tx_relay->m_bloom_filter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                         }
-                        tx_relay->m_tx_inventory_known_filter.insert(inv.hash);
-                        vInv.push_back(inv);
-                        if (vInv.size() == MAX_INV_SZ) {
-                            MakeAndPushMessage(node, NetMsgType::INV, vInv);
-                            vInv.clear();
+                        const auto announced_hash{append_transaction_inventory(txinfo.tx)};
+                        if (announced_hash) {
+                            tx_relay->m_tx_inventory_known_filter.insert(*announced_hash);
                         }
                     }
                 }
@@ -6492,21 +6655,24 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         // `TxRelay::m_tx_inventory_known_filter` contains either txids or wtxids
                         // depending on whether our peer supports wtxid-relay. Therefore, first
                         // construct the inv and then use its hash for the filter check.
-                        const auto inv = peer.m_wtxid_relay ?
-                                             CInv{MSG_WTX, tx->GetWitnessHash().ToUint256()} :
-                                             CInv{MSG_TX, tx->GetHash().ToUint256()};
+                        const uint256 announced_hash{announce_utreexo_positions ?
+                            tx->GetHash().ToUint256() :
+                            (peer.m_wtxid_relay ? tx->GetWitnessHash().ToUint256() :
+                                                tx->GetHash().ToUint256())};
                         // Check if not in the filter already
-                        if (tx_relay->m_tx_inventory_known_filter.contains(inv.hash)) {
+                        if (tx_relay->m_tx_inventory_known_filter.contains(announced_hash)) {
                             continue;
                         }
                         if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*tx)) continue;
                         // Send
-                        vInv.push_back(inv);
-                        if (vInv.size() == MAX_INV_SZ) {
-                            MakeAndPushMessage(node, NetMsgType::INV, vInv);
-                            vInv.clear();
+                        if (append_transaction_inventory(tx)) {
+                            tx_relay->m_tx_inventory_known_filter.insert(announced_hash);
+                        } else {
+                            // The index can be updating under its Forest lock
+                            // during a reorg. Keep this wtxid queued and retry
+                            // on the next trickle instead of blocking cs_main.
+                            tx_relay->m_tx_inventory_to_send.push_back(tx->GetWitnessHash());
                         }
-                        tx_relay->m_tx_inventory_known_filter.insert(inv.hash);
                     }
                 }
         }

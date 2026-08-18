@@ -70,6 +70,7 @@ from test_framework.messages import (
     msg_sendtxrcncl,
     msg_tx,
     msg_uproof,
+    msg_utreexotx,
     MSG_TX,
     MSG_TYPE_MASK,
     msg_verack,
@@ -155,6 +156,7 @@ MESSAGEMAP = {
     b"sendtxrcncl": msg_sendtxrcncl,
     b"tx": msg_tx,
     b"uproof": msg_uproof,
+    b"utreexotx": msg_utreexotx,
     b"verack": msg_verack,
     b"version": msg_version,
     b"wtxidrelay": msg_wtxidrelay,
@@ -572,6 +574,7 @@ class P2PInterface(P2PConnection):
     def on_sendtxrcncl(self, message): pass
     def on_tx(self, message): pass
     def on_uproof(self, message): pass
+    def on_utreexotx(self, message): pass
     def on_wtxidrelay(self, message): pass
 
     def on_inv(self, message):

@@ -933,9 +933,9 @@ std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
 }
 
 util::Expected<UtreexoTxProof, std::string> UtreexoIndex::ProveTransaction(
-    const CTransaction& tx) const
+    const CTransaction& tx, bool include_proof_hashes, bool try_forest_lock) const
 {
-    if (!CanServeProofs()) {
+    if (!IsBridge() || (!try_forest_lock && !CanServeProofs())) {
         return util::Unexpected{std::string{"Utreexo bridge checkpoint is not verified"}};
     }
     if (tx.IsCoinBase()) return util::Unexpected{std::string{"coinbase transactions have no input proof"}};
@@ -984,22 +984,46 @@ util::Expected<UtreexoTxProof, std::string> UtreexoIndex::ProveTransaction(
             continue;
         }
 
+        const auto construct_proof = [&]() -> util::Expected<UtreexoTxProof, std::string> {
+            kernel::utreexo::Proof proof;
+            if (include_proof_hashes) {
+                const auto generated{m_forest->Prove(confirmed_hashes)};
+                if (!generated) {
+                    return util::Unexpected{std::string{"cannot prove transaction inputs: "} +
+                                            std::string{node::utreexo::ForestErrorString(generated.error())}};
+                }
+                proof = *generated;
+            } else {
+                const auto targets{m_forest->GetLeafPositions(confirmed_hashes)};
+                if (!targets) {
+                    return util::Unexpected{std::string{"cannot locate transaction inputs: "} +
+                                            std::string{node::utreexo::ForestErrorString(targets.error())}};
+                }
+                proof.targets = *targets;
+            }
+            return UtreexoTxProof{
+                .block_hash = tip_hash,
+                .state = UtreexoState{
+                    .num_leaves = m_forest->GetStump().num_leaves,
+                    .roots = m_forest->GetStump().roots,
+                },
+                .proof = std::move(proof),
+                .inputs = std::move(inputs),
+            };
+        };
+
+        if (try_forest_lock) {
+            TRY_LOCK(m_mutex, forest_lock);
+            if (!forest_lock) {
+                return util::Unexpected{std::string{"Utreexo Forest is busy"}};
+            }
+            if (!m_checkpoint_verified || m_forest->GetBlockHash() != tip_hash) continue;
+            return construct_proof();
+        }
+
         LOCK(m_mutex);
         if (!m_checkpoint_verified || m_forest->GetBlockHash() != tip_hash) continue;
-        const auto proof{m_forest->Prove(confirmed_hashes)};
-        if (!proof) {
-            return util::Unexpected{std::string{"cannot prove transaction inputs: "} +
-                                    std::string{node::utreexo::ForestErrorString(proof.error())}};
-        }
-        return UtreexoTxProof{
-            .block_hash = tip_hash,
-            .state = UtreexoState{
-                .num_leaves = m_forest->GetStump().num_leaves,
-                .roots = m_forest->GetStump().roots,
-            },
-            .proof = *proof,
-            .inputs = std::move(inputs),
-        };
+        return construct_proof();
     }
     return util::Unexpected{std::string{"active chain changed while constructing proof"}};
 }

@@ -7,15 +7,21 @@
 
 #include <kernel/utreexo/hash.h>
 #include <kernel/utreexo/leaf.h>
+#include <kernel/utreexo/proof.h>
+#include <primitives/transaction.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <uint256.h>
+#include <util/expected.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <ios>
+#include <limits>
+#include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -31,6 +37,13 @@ inline constexpr size_t MAX_COMPACT_LEAF_SCRIPT_SIZE{10'000};
 // rust-bitcoin's transport bound used by the pinned Floresta compatibility
 // profile. Utreexo responses are outbound-only in this implementation.
 inline constexpr size_t MAX_PROOF_MESSAGE_SIZE{5'000'000};
+
+/** Pack up to four fixed-row Utreexo positions into each inventory hash. */
+std::vector<uint256> PackPositions(std::span<const uint64_t> positions);
+
+/** Decode canonical position inventory hashes, rejecting non-tail padding. */
+util::Expected<std::vector<uint64_t>, std::string> UnpackPositions(
+    std::span<const uint256> packed);
 
 enum class ProofRequestMask : uint8_t {
     NONE = 0,
@@ -197,6 +210,106 @@ private:
             stream >> value;
             output.push_back(std::move(value));
         }
+    }
+};
+
+/**
+ * The proof-carrying transaction format emitted by the pinned utreexod
+ * producer: proof targets, proof hashes, marked witness transaction, then one
+ * compact leaf for every confirmed input. No leaf-count field is present.
+ */
+struct TxProofMessage {
+    CMutableTransaction transaction;
+    kernel::utreexo::Proof proof;
+    std::vector<std::optional<CompactLeafData>> inputs;
+
+    bool IsValid() const
+    {
+        if (transaction.vin.size() > MAX_INPUTS_PER_BLOCK ||
+            inputs.size() != transaction.vin.size() ||
+            proof.targets.size() > MAX_INPUTS_PER_BLOCK ||
+            proof.hashes.size() > MAX_PROOF_HASHES) {
+            return false;
+        }
+        size_t confirmed{0};
+        for (size_t index{0}; index < inputs.size(); ++index) {
+            if (transaction.vin[index].prevout.n > std::numeric_limits<uint32_t>::max() >> 1) {
+                return false;
+            }
+            confirmed += inputs[index].has_value();
+        }
+        return confirmed == proof.targets.size();
+    }
+
+    template <typename Stream>
+    void Serialize(Stream& stream) const
+    {
+        if (!IsValid()) throw std::ios_base::failure("invalid Utreexo transaction proof");
+
+        WriteCompactSize(stream, proof.targets.size());
+        for (const uint64_t target : proof.targets) WriteCompactSize(stream, target);
+        WriteCompactSize(stream, proof.hashes.size());
+        for (const auto& hash : proof.hashes) stream << hash;
+
+        CMutableTransaction marked{transaction};
+        for (size_t index{0}; index < marked.vin.size(); ++index) {
+            marked.vin[index].prevout.n <<= 1;
+            if (!inputs[index]) marked.vin[index].prevout.n |= 1;
+        }
+        stream << TX_WITH_WITNESS(marked);
+        for (const auto& input : inputs) {
+            if (input) stream << *input;
+        }
+    }
+
+    template <typename Stream>
+    void Unserialize(Stream& stream)
+    {
+        const uint64_t target_count{ReadCompactSize(stream)};
+        if (target_count > MAX_INPUTS_PER_BLOCK) {
+            throw std::ios_base::failure("oversized Utreexo transaction target vector");
+        }
+        proof.targets.clear();
+        proof.targets.reserve(target_count);
+        for (uint64_t i{0}; i < target_count; ++i) {
+            proof.targets.push_back(ReadCompactSize(stream));
+        }
+
+        const uint64_t hash_count{ReadCompactSize(stream)};
+        if (hash_count > MAX_PROOF_HASHES) {
+            throw std::ios_base::failure("oversized Utreexo transaction proof vector");
+        }
+        if constexpr (requires { stream.size(); }) {
+            if (hash_count > stream.size() / kernel::utreexo::Hash{}.size()) {
+                throw std::ios_base::failure("truncated Utreexo transaction proof vector");
+            }
+        }
+        proof.hashes.clear();
+        proof.hashes.reserve(hash_count);
+        for (uint64_t i{0}; i < hash_count; ++i) {
+            kernel::utreexo::Hash hash;
+            stream >> hash;
+            proof.hashes.push_back(hash);
+        }
+
+        stream >> TX_WITH_WITNESS(transaction);
+        if (transaction.vin.size() > MAX_INPUTS_PER_BLOCK) {
+            throw std::ios_base::failure("oversized Utreexo transaction input vector");
+        }
+        inputs.clear();
+        inputs.reserve(transaction.vin.size());
+        for (CTxIn& input : transaction.vin) {
+            const bool unconfirmed{(input.prevout.n & 1) != 0};
+            input.prevout.n >>= 1;
+            if (unconfirmed) {
+                inputs.emplace_back(std::nullopt);
+            } else {
+                CompactLeafData leaf;
+                stream >> leaf;
+                inputs.emplace_back(std::move(leaf));
+            }
+        }
+        if (!IsValid()) throw std::ios_base::failure("invalid Utreexo transaction proof");
     }
 };
 

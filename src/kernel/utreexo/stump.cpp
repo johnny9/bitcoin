@@ -90,6 +90,14 @@ uint64_t StartPositionAtRow(uint8_t row, uint8_t forest_rows)
     return static_cast<uint64_t>(width - (static_cast<unsigned __int128>(2) << (forest_rows - row)));
 }
 
+uint64_t TranslatePosition(uint64_t position, uint8_t from_rows, uint8_t to_rows)
+{
+    const auto row{DetectRow(position, from_rows)};
+    if (!row || *row == 0 || from_rows == to_rows) return position;
+    return position - StartPositionAtRow(*row, from_rows) +
+        StartPositionAtRow(*row, to_rows);
+}
+
 uint64_t PositionMask(uint8_t forest_rows)
 {
     const unsigned __int128 width{static_cast<unsigned __int128>(2) << forest_rows};
@@ -141,7 +149,8 @@ std::optional<uint64_t> NormalizeTarget(uint64_t target, uint64_t num_leaves, ui
     return std::nullopt;
 }
 
-std::vector<uint64_t> ProofPositions(std::vector<uint64_t> targets, uint64_t num_leaves, uint8_t forest_rows)
+std::vector<uint64_t> DynamicProofPositions(
+    std::vector<uint64_t> targets, uint64_t num_leaves, uint8_t forest_rows)
 {
     std::sort(targets.begin(), targets.end());
     std::vector<uint64_t> proof_positions;
@@ -212,7 +221,8 @@ util::Expected<std::vector<Node>, Error> CalculateRoots(
         return util::Unexpected{Error::DUPLICATE_TARGET};
     }
 
-    const std::vector<uint64_t> proof_positions{ProofPositions(sorted_targets, stump.num_leaves, forest_rows)};
+    const std::vector<uint64_t> proof_positions{
+        DynamicProofPositions(sorted_targets, stump.num_leaves, forest_rows)};
     if (proof_positions.size() != proof.hashes.size()) {
         return util::Unexpected{Error::PROOF_HASH_COUNT_MISMATCH};
     }
@@ -300,6 +310,33 @@ util::Expected<void, Error> AddLeaves(Stump& stump, std::span<const Hash> additi
 }
 
 } // namespace
+
+util::Expected<std::vector<uint64_t>, Error> GetProofPositions(
+    std::span<const uint64_t> targets, uint64_t num_leaves)
+{
+    if (num_leaves > MAX_NUM_LEAVES) return util::Unexpected{Error::LEAF_COUNT_OVERFLOW};
+    if (targets.size() > MAX_PROOF_TARGETS) return util::Unexpected{Error::TOO_MANY_TARGETS};
+
+    const uint8_t forest_rows{TreeRows(num_leaves)};
+    std::vector<uint64_t> normalized;
+    normalized.reserve(targets.size());
+    for (const uint64_t target : targets) {
+        const auto position{NormalizeTarget(target, num_leaves, forest_rows)};
+        if (!position) return util::Unexpected{Error::INVALID_TARGET};
+        normalized.push_back(*position);
+    }
+    std::sort(normalized.begin(), normalized.end());
+    if (std::adjacent_find(normalized.begin(), normalized.end()) != normalized.end()) {
+        return util::Unexpected{Error::DUPLICATE_TARGET};
+    }
+
+    std::vector<uint64_t> positions{
+        DynamicProofPositions(std::move(normalized), num_leaves, forest_rows)};
+    for (uint64_t& position : positions) {
+        position = TranslatePosition(position, forest_rows, MAX_FOREST_ROWS);
+    }
+    return positions;
+}
 
 util::Expected<void, Error> Stump::Validate() const
 {

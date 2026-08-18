@@ -52,6 +52,7 @@ SHORTID = {
     28: b"addrv2",
     29: b"uproof",
     30: b"getuproof",
+    34: b"utreexotx",
     37: b"feature",
 }
 

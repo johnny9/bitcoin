@@ -90,6 +90,10 @@ public:
     util::Expected<kernel::utreexo::Proof, ForestError> Prove(
         std::span<const kernel::utreexo::Hash> leaves) const;
 
+    /** Resolve only canonical fixed-row leaf targets without reading proof siblings. */
+    util::Expected<std::vector<uint64_t>, ForestError> GetLeafPositions(
+        std::span<const kernel::utreexo::Hash> leaves) const;
+
     /** Generate the deletion proof and atomically apply one block. */
     util::Expected<kernel::utreexo::Proof, std::string> Apply(
         const uint256& block_hash,

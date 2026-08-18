@@ -66,6 +66,8 @@ std::string CInv::GetMessageType() const
     case MSG_TX:             return cmd.append(NetMsgType::TX);
     // WTX is not a message type, just an inv type
     case MSG_WTX:            return cmd.append("wtx");
+    case MSG_UTREEXO_PROOF_HASH: return "utreexoproofhash";
+    case MSG_UTREEXO_TX:     return NetMsgType::UTREEXOTX;
     case MSG_BLOCK:          return cmd.append(NetMsgType::BLOCK);
     case MSG_FILTERED_BLOCK: return cmd.append(NetMsgType::MERKLEBLOCK);
     case MSG_CMPCT_BLOCK:    return cmd.append(NetMsgType::CMPCTBLOCK);

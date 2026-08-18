@@ -68,9 +68,13 @@ MSG_BLOCK = 2
 MSG_FILTERED_BLOCK = 3
 MSG_CMPCT_BLOCK = 4
 MSG_WTX = 5
+MSG_UTREEXO_PROOF_HASH = 6
 MSG_WITNESS_FLAG = 1 << 30
+MSG_UTREEXO_FLAG = 1 << 24
 MSG_TYPE_MASK = 0xffffffff >> 2
 MSG_WITNESS_TX = MSG_TX | MSG_WITNESS_FLAG
+MSG_UTREEXO_TX = MSG_TX | MSG_UTREEXO_FLAG
+MSG_WITNESS_UTREEXO_TX = MSG_UTREEXO_TX | MSG_WITNESS_FLAG
 
 FILTER_TYPE_BASIC = 0
 
@@ -432,6 +436,9 @@ class CInv:
         MSG_FILTERED_BLOCK: "filtered Block",
         MSG_CMPCT_BLOCK: "CompactBlock",
         MSG_WTX: "WTX",
+        MSG_UTREEXO_PROOF_HASH: "UtreexoProofHash",
+        MSG_UTREEXO_TX: "UtreexoTx",
+        MSG_WITNESS_UTREEXO_TX: "WitnessUtreexoTx",
     }
 
     def __init__(self, t=0, h=0):
@@ -1995,6 +2002,49 @@ class msg_uproof:
         result += b"".join(ser_compact_size(target) for target in self.targets)
         result += ser_compact_size(len(self.leaf_data))
         result += b"".join(leaf.serialize() for leaf in self.leaf_data)
+        return result
+
+
+class msg_utreexotx:
+    __slots__ = ("tx", "targets", "proof_hashes", "leaf_data")
+    msgtype = b"utreexotx"
+
+    def __init__(self):
+        self.tx = CTransaction()
+        self.targets = []
+        self.proof_hashes = []
+        self.leaf_data = []
+
+    def deserialize(self, f):
+        self.targets = [deser_compact_size(f) for _ in range(deser_compact_size(f))]
+        self.proof_hashes = [f.read(32) for _ in range(deser_compact_size(f))]
+        self.tx = CTransaction()
+        self.tx.deserialize(f)
+        self.leaf_data = []
+        for txin in self.tx.vin:
+            unconfirmed = txin.prevout.n & 1
+            txin.prevout.n >>= 1
+            if unconfirmed:
+                self.leaf_data.append(None)
+            else:
+                leaf = UtreexoCompactLeafData()
+                leaf.deserialize(f)
+                self.leaf_data.append(leaf)
+
+    def serialize(self):
+        assert_equal(len(self.leaf_data), len(self.tx.vin))
+        marked = CTransaction(self.tx)
+        for txin, leaf in zip(marked.vin, self.leaf_data):
+            assert txin.prevout.n <= 0x7fffffff
+            txin.prevout.n <<= 1
+            if leaf is None:
+                txin.prevout.n |= 1
+        result = ser_compact_size(len(self.targets))
+        result += b"".join(ser_compact_size(target) for target in self.targets)
+        result += ser_compact_size(len(self.proof_hashes))
+        result += b"".join(self.proof_hashes)
+        result += marked.serialize_with_witness()
+        result += b"".join(leaf.serialize() for leaf in self.leaf_data if leaf is not None)
         return result
 
 class msg_sendtxrcncl:

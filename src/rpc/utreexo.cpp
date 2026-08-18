@@ -519,6 +519,9 @@ RPCMethod getutreexotxproof()
             {RPCResult::Type::STR_HEX, "blockhash", "Stump block hash"},
             StateResult("state", "Current Stump"),
             ProofResult(),
+            {RPCResult::Type::ARR, "proof_positions", "Fixed 63-row positions corresponding to proof hashes", {
+                {RPCResult::Type::NUM, "", "Proof hash position"},
+            }},
             {RPCResult::Type::ARR, "inputs", "Input classification and authenticated leaves", {
                 {RPCResult::Type::OBJ, "", "Transaction input", {
                     {RPCResult::Type::NUM, "input_index", "Input index"},
@@ -549,6 +552,13 @@ RPCMethod getutreexotxproof()
             result.pushKV("blockhash", tx_proof->block_hash.GetHex());
             result.pushKV("state", StateToJSON(tx_proof->state));
             result.pushKV("proof", ProofToJSON(tx_proof->proof));
+            const auto positions{kernel::utreexo::GetProofPositions(
+                tx_proof->proof.targets, tx_proof->state.num_leaves)};
+            if (!positions || positions->size() != tx_proof->proof.hashes.size()) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR,
+                                   "Cannot derive Utreexo proof hash positions");
+            }
+            result.pushKV("proof_positions", TargetsToJSON(*positions));
             result.pushKV("inputs", std::move(inputs));
             return result;
         },

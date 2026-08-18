@@ -27,6 +27,7 @@
 namespace {
 
 using kernel::utreexo::Error;
+using kernel::utreexo::GetProofPositions;
 using kernel::utreexo::Hash;
 using kernel::utreexo::Proof;
 using kernel::utreexo::Stump;
@@ -165,6 +166,16 @@ BOOST_AUTO_TEST_CASE(fixed_position_compatibility)
         .targets = {0, (uint64_t{1} << 63) + 1, (uint64_t{1} << 63) + 3},
         .hashes = hashes,
     }).has_value());
+
+    const std::array<uint64_t, 3> dynamic_targets{0, 9, 11};
+    const std::array<uint64_t, 3> fixed_targets{
+        0, (uint64_t{1} << 63) + 1, (uint64_t{1} << 63) + 3};
+    const auto dynamic_positions{GetProofPositions(dynamic_targets, stump.num_leaves)};
+    const auto fixed_positions{GetProofPositions(fixed_targets, stump.num_leaves)};
+    BOOST_REQUIRE(dynamic_positions.has_value());
+    BOOST_REQUIRE(fixed_positions.has_value());
+    BOOST_CHECK(*dynamic_positions == *fixed_positions);
+    BOOST_CHECK_EQUAL(fixed_positions->size(), hashes.size());
 }
 
 BOOST_AUTO_TEST_CASE(serialization_roundtrip)
@@ -258,6 +269,10 @@ BOOST_AUTO_TEST_CASE(reject_invalid_encodings_and_proofs)
         std::array<Hash, 2>{HashPreimage(3), HashPreimage(3)},
         Proof{.targets = {9, (uint64_t{1} << 63) + 1}, .hashes = {}}),
         Error::DUPLICATE_TARGET);
+    CheckError(GetProofPositions(std::array<uint64_t, 1>{1}, 1), Error::INVALID_TARGET);
+    CheckError(GetProofPositions(std::array<uint64_t, 2>{0, 0}, 1), Error::DUPLICATE_TARGET);
+    CheckError(GetProofPositions({}, kernel::utreexo::MAX_NUM_LEAVES + 1),
+               Error::LEAF_COUNT_OVERFLOW);
 
     const Stump full{
         .num_leaves = kernel::utreexo::MAX_NUM_LEAVES,

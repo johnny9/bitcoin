@@ -188,7 +188,9 @@ public:
     void RecordProofRateLimited();
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;
     std::optional<UtreexoBlockProof> LookUpProof(const CBlockIndex& block_index) const;
-    util::Expected<UtreexoTxProof, std::string> ProveTransaction(const CTransaction& tx) const;
+    util::Expected<UtreexoTxProof, std::string> ProveTransaction(
+        const CTransaction& tx, bool include_proof_hashes = true,
+        bool try_forest_lock = false) const;
 };
 
 extern std::unique_ptr<UtreexoIndex> g_utreexo_index;

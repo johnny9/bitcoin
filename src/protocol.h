@@ -272,6 +272,8 @@ inline constexpr const char* FEATURE{"feature"};
 inline constexpr const char* UPROOF{"uproof"};
 /** Request a Utreexo inclusion proof for one block. */
 inline constexpr const char* GETUPROOF{"getuproof"};
+/** Transaction with a Utreexo proof for every confirmed input. */
+inline constexpr const char* UTREEXOTX{"utreexotx"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -314,6 +316,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::FEATURE,
     NetMsgType::UPROOF,
     NetMsgType::GETUPROOF,
+    NetMsgType::UTREEXOTX,
 })};
 
 inline constexpr size_t MAX_FEATUREID_LENGTH{80};
@@ -500,6 +503,7 @@ public:
 
 /** getdata message type flags */
 inline constexpr uint32_t MSG_WITNESS_FLAG = 1 << 30;
+inline constexpr uint32_t MSG_UTREEXO_FLAG = 1 << 24;
 inline constexpr uint32_t MSG_TYPE_MASK = 0xffffffff >> 2;
 
 /** getdata / inv message types.
@@ -511,11 +515,15 @@ enum GetDataMsg : uint32_t {
     MSG_TX = 1,
     MSG_BLOCK = 2,
     MSG_WTX = 5,                                      //!< Defined in BIP 339
-    // The following can only occur in getdata. Invs always use TX/WTX or BLOCK.
+    MSG_UTREEXO_PROOF_HASH = 6,                       //!< Experimental BIP183 draft
+    // The following transaction types occur in getdata; Utreexo proof-hash
+    // positions occur in both inv and getdata.
     MSG_FILTERED_BLOCK = 3,                           //!< Defined in BIP37
     MSG_CMPCT_BLOCK = 4,                              //!< Defined in BIP152
     MSG_WITNESS_BLOCK = MSG_BLOCK | MSG_WITNESS_FLAG, //!< Defined in BIP144
     MSG_WITNESS_TX = MSG_TX | MSG_WITNESS_FLAG,       //!< Defined in BIP144
+    MSG_UTREEXO_TX = MSG_TX | MSG_UTREEXO_FLAG,       //!< Experimental BIP183 draft
+    MSG_WITNESS_UTREEXO_TX = MSG_UTREEXO_TX | MSG_WITNESS_FLAG,
     // MSG_FILTERED_WITNESS_BLOCK is defined in BIP144 as reserved for future
     // use and remains unused.
     // MSG_FILTERED_WITNESS_BLOCK = MSG_FILTERED_BLOCK | MSG_WITNESS_FLAG,
@@ -539,6 +547,11 @@ public:
     bool IsMsgTx() const { return type == MSG_TX; }
     bool IsMsgBlk() const { return type == MSG_BLOCK; }
     bool IsMsgWtx() const { return type == MSG_WTX; }
+    bool IsMsgUtreexoProofHash() const { return type == MSG_UTREEXO_PROOF_HASH; }
+    bool IsMsgUtreexoTx() const
+    {
+        return type == MSG_UTREEXO_TX || type == MSG_WITNESS_UTREEXO_TX;
+    }
     bool IsMsgFilteredBlk() const { return type == MSG_FILTERED_BLOCK; }
     bool IsMsgCmpctBlk() const { return type == MSG_CMPCT_BLOCK; }
     bool IsMsgWitnessBlk() const { return type == MSG_WITNESS_BLOCK; }
@@ -546,7 +559,7 @@ public:
     // Combined-message helper methods
     bool IsGenTxMsg() const
     {
-        return type == MSG_TX || type == MSG_WTX || type == MSG_WITNESS_TX;
+        return type == MSG_TX || type == MSG_WTX || type == MSG_WITNESS_TX || IsMsgUtreexoTx();
     }
     bool IsGenBlkMsg() const
     {
@@ -557,7 +570,7 @@ public:
     uint256 hash;
 };
 
-/** Convert a TX/WITNESS_TX/WTX CInv to a GenTxid. */
+/** Convert a TX/WITNESS_TX/WTX/UTREEXO_TX CInv to a GenTxid. */
 GenTxid ToGenTxid(const CInv& inv);
 
 #endif // BITCOIN_PROTOCOL_H

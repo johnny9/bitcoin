@@ -19,6 +19,14 @@ namespace kernel::utreexo {
 inline constexpr uint64_t MAX_NUM_LEAVES{uint64_t{1} << 63};
 inline constexpr size_t MAX_STUMP_ROOTS{64};
 
+/**
+ * Return the canonical fixed-63-row positions of the sibling hashes needed
+ * for a proof. Targets may use either fixed-63-row or legacy dynamic-row
+ * coordinates, matching Stump::Verify().
+ */
+util::Expected<std::vector<uint64_t>, Error> GetProofPositions(
+    std::span<const uint64_t> targets, uint64_t num_leaves);
+
 struct Stump {
     uint64_t num_leaves{0};
     std::vector<Hash> roots;

@@ -2,7 +2,7 @@
 # Copyright (c) 2026-present The Bitcoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://opensource.org/license/mit-license.php.
-"""Exercise Floresta-compatible archived getuproof/uproof serving."""
+"""Exercise Floresta-compatible block and transaction proof serving."""
 
 import json
 import os
@@ -12,11 +12,16 @@ import urllib.request
 
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.messages import (
+    CInv,
+    MSG_TX,
+    MSG_UTREEXO_PROOF_HASH,
+    MSG_WITNESS_UTREEXO_TX,
     NODE_UTREEXO,
     NODE_UTREEXO_ARCHIVE,
+    msg_getdata,
     msg_getuproof,
 )
-from test_framework.p2p import P2PInterface
+from test_framework.p2p import P2PInterface, P2P_SERVICES
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, p2p_port, rpc_port
 from test_framework.wallet import MiniWallet
@@ -30,6 +35,40 @@ class UtreexoP2PTest(BitcoinTestFramework):
 
     def wait_for_index(self):
         self.wait_until(lambda: self.nodes[0].getindexinfo()["utreexo"]["synced"])
+
+    @staticmethod
+    def pack_positions(positions):
+        packed = []
+        for offset in range(0, len(positions), 4):
+            values = positions[offset:offset + 4] + [0xffffffffffffffff] * 4
+            payload = b"".join(value.to_bytes(8, "little") for value in values[:4])
+            packed.append(CInv(MSG_UTREEXO_PROOF_HASH, int.from_bytes(payload, "little")))
+        return packed
+
+    @staticmethod
+    def unpack_positions(inventory):
+        positions = []
+        padded = False
+        for item in inventory:
+            assert_equal(item.type, MSG_UTREEXO_PROOF_HASH)
+            payload = item.hash.to_bytes(32, "little")
+            for offset in range(0, 32, 8):
+                value = int.from_bytes(payload[offset:offset + 8], "little")
+                if value == 0xffffffffffffffff:
+                    padded = True
+                else:
+                    assert not padded
+                    positions.append(value)
+        return positions
+
+    @staticmethod
+    def request_transaction(peer, txid, positions):
+        peer.last_message.pop("utreexotx", None)
+        request = [CInv(MSG_WITNESS_UTREEXO_TX, int(txid, 16))]
+        request.extend(UtreexoP2PTest.pack_positions(positions))
+        peer.send_without_ping(msg_getdata(inv=request))
+        peer.wait_until(lambda: "utreexotx" in peer.last_message)
+        return peer.last_message["utreexotx"]
 
     @staticmethod
     def request(peer, block_hash, *, mask=7, proof_bitmap=b"", leaf_bitmap=b""):
@@ -140,7 +179,8 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert_equal(info["serving"], True)
 
         self.log.info("Advertise the service bits and serve the exact full proof over P2P")
-        peer = node.add_p2p_connection(P2PInterface())
+        peer = node.add_p2p_connection(
+            P2PInterface(), services=P2P_SERVICES | NODE_UTREEXO)
         assert peer.nServices & NODE_UTREEXO
         assert peer.nServices & NODE_UTREEXO_ARCHIVE
         response = self.request(peer, block_hash)
@@ -168,14 +208,90 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert service["average_ms"] >= 0
         assert service["max_ms"] >= service["average_ms"]
 
+        self.log.info("Advertise leaf targets and serve a complete proof-carrying mempool transaction")
+        transaction = wallet.send_self_transfer(from_node=node)
+        peer.wait_until(
+            lambda: "tx" in peer.last_message
+            and peer.last_message["tx"].tx.txid_hex == transaction["txid"],
+            timeout=15,
+        )
+        rpc_tx_proof = node.getutreexotxproof(transaction["hex"])
+        announcement = peer.last_message["inv"].inv
+        tx_index = next(
+            index for index, item in enumerate(announcement)
+            if item.type == MSG_TX and item.hash == int(transaction["txid"], 16)
+        )
+        advertised_targets = self.unpack_positions(announcement[tx_index + 1:])
+        assert_equal(advertised_targets, rpc_tx_proof["proof"]["targets"])
+
+        wire_tx_proof = self.request_transaction(
+            peer, transaction["txid"], rpc_tx_proof["proof_positions"])
+        assert_equal(wire_tx_proof.tx.txid_hex, transaction["txid"])
+        assert_equal(wire_tx_proof.targets, rpc_tx_proof["proof"]["targets"])
+        assert_equal(
+            [value.hex() for value in wire_tx_proof.proof_hashes],
+            rpc_tx_proof["proof"]["hashes"],
+        )
+        assert_equal(len(wire_tx_proof.leaf_data), len(rpc_tx_proof["inputs"]))
+        for wire_leaf, rpc_input in zip(wire_tx_proof.leaf_data, rpc_tx_proof["inputs"]):
+            assert_equal(wire_leaf is not None, rpc_input["confirmed"])
+            if wire_leaf is None:
+                continue
+            assert_equal(wire_leaf.header_code, rpc_input["leaf"]["header_code"])
+            assert_equal(wire_leaf.amount, rpc_input["leaf"]["amount"])
+            assert_equal(wire_leaf.script_pub_key.hex(), rpc_input["leaf"]["script_pub_key"])
+
+        self.log.info("Return proof hashes in requested-position order and omit cached hashes")
+        requested_indexes = [len(rpc_tx_proof["proof_positions"]) - 1, 0]
+        requested_positions = [rpc_tx_proof["proof_positions"][index] for index in requested_indexes]
+        partial_tx_proof = self.request_transaction(
+            peer, transaction["txid"], requested_positions)
+        assert_equal(
+            [value.hex() for value in partial_tx_proof.proof_hashes],
+            [rpc_tx_proof["proof"]["hashes"][index] for index in requested_indexes],
+        )
+        cached_tx_proof = self.request_transaction(peer, transaction["txid"], [])
+        assert_equal(cached_tx_proof.proof_hashes, [])
+
+        self.log.info("Reject a requested position outside the transaction proof")
+        peer.last_message.pop("utreexotx", None)
+        invalid_request = [CInv(MSG_WITNESS_UTREEXO_TX, int(transaction["txid"], 16))]
+        invalid_request.extend(self.pack_positions([0xfffffffffffffffe]))
+        peer.send_and_ping(msg_getdata(inv=invalid_request))
+        assert "utreexotx" not in peer.last_message
+
+        if checker := os.environ.get("UTREEXOD_WIRE_CHECKER"):
+            self.log.info("Decode the live transaction proof with pinned utreexod production code")
+            fixture = Path(self.options.tmpdir) / "core-utreexod-wire-tx.json"
+            fixture.write_text(json.dumps({
+                "response_hex": wire_tx_proof.serialize().hex(),
+                "txid": transaction["txid"],
+                "targets": rpc_tx_proof["proof"]["targets"],
+                "num_leaves": rpc_tx_proof["state"]["num_leaves"],
+                "proof_positions": rpc_tx_proof["proof_positions"],
+                "proof_hashes": rpc_tx_proof["proof"]["hashes"],
+                "inputs": [({
+                    "confirmed": False,
+                    "header_code": 0,
+                    "amount": 0,
+                    "script_pub_key": "",
+                } if not rpc_input["confirmed"] else {
+                    "confirmed": True,
+                    "header_code": rpc_input["leaf"]["header_code"],
+                    "amount": rpc_input["leaf"]["amount"],
+                    "script_pub_key": rpc_input["leaf"]["script_pub_key"],
+                }) for rpc_input in rpc_tx_proof["inputs"]],
+            }), encoding="utf8")
+            subprocess.run([checker, fixture], check=True)
+
         self.log.info("Do not serve unknown blocks")
         peer.last_message.pop("uproof", None)
         peer.send_and_ping(msg_getuproof(block_hash=int("ff" * 32, 16)))
         assert "uproof" not in peer.last_message
         service = node.getutreexoinfo()["proof_service"]
-        assert_equal(service["requests"], 3)
-        assert_equal(service["served"], 2)
-        assert_equal(service["unavailable"], 1)
+        assert_equal(service["requests"], 7)
+        assert_equal(service["served"], 5)
+        assert_equal(service["unavailable"], 2)
 
         if checker := os.environ.get("UTREEXO_FLORESTA_CHECKER"):
             self.log.info("Decode the live P2P payload with pinned, unmodified Floresta code")

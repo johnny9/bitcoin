@@ -298,6 +298,29 @@ std::optional<NodeRecord> GetNodeAtPosition(
 }
 
 template <typename ReadNode, typename ReadLeaf>
+util::Expected<std::vector<uint64_t>, ForestError> LeafPositionsFromDisk(
+    std::span<const kernel::utreexo::Hash> leaves,
+    const MetadataRecord& metadata,
+    ReadNode&& read_node,
+    ReadLeaf&& read_leaf)
+{
+    std::vector<uint64_t> targets;
+    targets.reserve(leaves.size());
+    std::set<kernel::utreexo::Hash> requested;
+    const uint8_t forest_rows{TreeRows(metadata.num_leaves)};
+    for (const auto& hash : leaves) {
+        if (IsEmpty(hash)) return util::Unexpected{ForestError::EMPTY_LEAF};
+        if (!requested.insert(hash).second) return util::Unexpected{ForestError::DUPLICATE_LEAF};
+        const auto leaf_id{read_leaf(hash)};
+        if (!leaf_id) return util::Unexpected{ForestError::MISSING_LEAF};
+        const auto position{GetPosition(*leaf_id, metadata, read_node)};
+        if (!position) return util::Unexpected{ForestError::MISSING_NODE};
+        targets.push_back(Translate(*position, forest_rows, MAX_FOREST_ROWS));
+    }
+    return targets;
+}
+
+template <typename ReadNode, typename ReadLeaf>
 util::Expected<kernel::utreexo::Proof, ForestError> ProveFromDisk(
     std::span<const kernel::utreexo::Hash> leaves,
     const MetadataRecord& metadata,
@@ -880,6 +903,18 @@ public:
         }
     }
 
+    util::Expected<std::vector<uint64_t>, ForestError> GetLeafPositions(
+        std::span<const kernel::utreexo::Hash> leaves) const
+    {
+        try {
+            return LeafPositionsFromDisk(leaves, m_metadata,
+                [&](uint64_t id) { return ReadNode(id); },
+                [&](const kernel::utreexo::Hash& hash) { return ReadLeaf(hash); });
+        } catch (const std::exception&) {
+            return util::Unexpected{ForestError::MISSING_NODE};
+        }
+    }
+
     util::Expected<kernel::utreexo::Proof, std::string> Apply(
         const uint256& block_hash,
         int height,
@@ -1067,6 +1102,12 @@ util::Expected<kernel::utreexo::Proof, ForestError> ForestStore::Prove(
     std::span<const kernel::utreexo::Hash> leaves) const
 {
     return m_impl->Prove(leaves);
+}
+
+util::Expected<std::vector<uint64_t>, ForestError> ForestStore::GetLeafPositions(
+    std::span<const kernel::utreexo::Hash> leaves) const
+{
+    return m_impl->GetLeafPositions(leaves);
 }
 
 util::Expected<kernel::utreexo::Proof, std::string> ForestStore::Apply(
