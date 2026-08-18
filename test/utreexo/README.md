@@ -17,8 +17,9 @@ production `LeafData` code and its pinned rustreexo 0.6.0 dependency. It checks:
   and hashes its leaves, derives additions from the Bitcoin block, and reaches Core's exact
   post-block Stump;
 - Floresta's production decoder consuming the exact bytes of a live Core `uproof`; and
-- the pinned, unmodified `florestad` syncing on regtest with Core as its only peer, followed by
-  validation of an additional newly mined spending transaction and its block proof; and
+- the pinned, unmodified `florestad` bootstrapping from archive mode, validating a newly mined
+  spending block, surviving Core's two-block reorg, then restarting from the same compact state
+  and validating another spending block from bounded bridge mode; and
 - pinned utreexod production code decoding Core's live `utreexotx`, independently deriving every
   required sibling position from the advertised targets, and comparing all requested hashes and
   compact leaves.

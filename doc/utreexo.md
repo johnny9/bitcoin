@@ -196,9 +196,9 @@ blocks. Do not use that option when the required historical block or undo files 
 serving only after the index has caught up to Core's validated active-chain tip. It does not
 change Core's UTXO set, mempool validation, block validation, or mining behavior.
 
-Both enabled modes append `utreexo` to Core's BIP14 user-agent comments, for example
-`/Satoshi:30.99.0(utreexo)/`. This is informational peer identification only. It does not claim
-a Utreexo service bit or imply support for an experimental proof P2P protocol.
+Every enabled mode appends `utreexo` to Core's BIP14 user-agent comments, for example
+`/Satoshi:30.99.0(utreexo)/`. This identifies the experimental build independently of the service
+bits described below.
 
 On mainnet and default signet, indexing from genesis must pass the pinned compatibility
 checkpoint before proof serving is enabled. A block-hash, leaf-count, or root mismatch stops the
@@ -241,13 +241,17 @@ is unbounded. Historical measurements from the draft protocol put proof data in 
 gigabytes, so a mainnet operator should budget roughly a terabyte for the proof archive in addition
 to Core's blocks, chainstate, index database, and current Forest.
 
-When archive mode is configured, Core advertises Floresta's current experimental service bits
-`NODE_UTREEXO` (bit 12) and `NODE_UTREEXO_ARCHIVE` (bit 13). As with `NODE_NETWORK` during IBD,
-the bits describe the configured eventual role; `getuproof` requests are ignored until the index
-is caught up to the validated active-chain tip and the compatibility checkpoint is verified.
+Bridge mode advertises Floresta's current experimental `NODE_UTREEXO` service bit (bit 12) and
+serves any retained active-chain block proof. Archive mode additionally advertises
+`NODE_UTREEXO_ARCHIVE` (bit 13) and serves historical proofs from genesis. As with `NODE_NETWORK`
+during IBD, the bits describe the configured eventual role; `getuproof` requests are ignored until
+the index is caught up to the validated active-chain tip and the compatibility checkpoint is
+verified.
 
-The pinned Floresta revision selects block-proof peers using `NODE_UTREEXO`, so interoperable
-archive nodes currently have to advertise both bits. Core also implements the pinned utreexod
+The pinned Floresta revision requires `NODE_UTREEXO_ARCHIVE` during initial block download and
+selects `NODE_UTREEXO` peers for current block proofs. It can therefore follow new blocks from a
+bridge after obtaining its initial state and history elsewhere; syncing it from scratch requires
+archive mode. Core also implements the pinned utreexod
 proof-carrying transaction producer protocol. For a `NODE_UTREEXO` peer, transaction inventory is
 a normal `MSG_TX` item followed immediately by zero or more `MSG_UTREEXO_PROOF_HASH` items. Each
 inventory hash packs four fixed-row leaf target positions as little-endian `uint64_t` values and
