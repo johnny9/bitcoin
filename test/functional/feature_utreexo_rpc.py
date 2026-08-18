@@ -63,6 +63,7 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert io["node_writes"] > 0
         assert io["leaf_writes"] > 0
         assert io["write_batches"] > 0
+        assert io["sync_batches"] > 0
         latency = info["forest"]["latency_ms"]
         assert latency["apply_calls"] > 0
         assert latency["proof_calls"] >= latency["apply_calls"]

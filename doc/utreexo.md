@@ -170,6 +170,9 @@ needed after an unclean shutdown.
 
 The Forest database and `BaseIndex` database intentionally use separate atomic batches. Their
 block hashes form a shared commit identity. On normal startup they match and no replay is needed.
+Before `BaseIndex` publishes a locator, the Forest synchronously rewrites its tip marker; this
+flushes every preceding node, leaf, and undo update in the Forest WAL. Startup reconciliation is
+also synchronously flushed before recovery records in the index database may be pruned.
 If a crash leaves the Forest ahead of the committed `BaseIndex` locator, startup rewinds it with
 Utreexo undo. If the Forest is behind, startup replays only missing immutable block records. A
 format version and the committed `(block hash, Stump)` marker remain in the same batch as the
@@ -196,8 +199,9 @@ While the index is catching up, `debug.log` emits a `Utreexo performance` line e
 and once at the end of a multi-block catch-up. It includes the current and target heights,
 progress, block/addition/deletion rates, ETA, complete-block and delta latency, Forest update and
 database latency, proof p95 latency, LRU hit rate, logical node/leaf I/O, database size and growth,
-LevelDB compaction time, and observed Forest write stalls. A write stall is an atomic Forest batch
-that takes at least 100 milliseconds; it is an observation, not a LevelDB stop-write counter.
+LevelDB compaction time, durability barriers, and observed Forest write stalls. A write stall is an
+atomic Forest batch that takes at least 100 milliseconds; it is an observation, not a LevelDB
+stop-write counter.
 
 `getutreexoinfo` exposes the same measurements in machine-readable form. Its `performance` object
 contains per-process index throughput, ETA, and phase latency. The `forest.cache`, `forest.io`, and

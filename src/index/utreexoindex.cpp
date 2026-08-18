@@ -474,6 +474,7 @@ void UtreexoIndex::MaybeLogPerformance(int height)
     const uint64_t update_calls{apply_calls + record_calls};
     const uint64_t update_us{apply_us + record_us};
     const uint64_t db_writes{CounterDelta(forest.write_batches, m_last_forest_stats.write_batches)};
+    const uint64_t sync_writes{CounterDelta(forest.sync_batches, m_last_forest_stats.sync_batches)};
     const uint64_t db_write_us{CounterDelta(
         forest.db_write_total_us, m_last_forest_stats.db_write_total_us)};
     const uint64_t compaction_us{CounterDelta(
@@ -488,7 +489,7 @@ void UtreexoIndex::MaybeLogPerformance(int height)
             "eta=%.1f min add=%.1f/s del=%.1f/s block=%.2f ms delta=%.2f ms "
             "forest=%.2f ms forestdb=%.2f ms indexdb=%.2f ms proof_p95=%.2f ms "
             "cache=%.1f%% (%u/%u) reads=%u/%u writes=%u/%u disk=%.2f GiB "
-            "growth=%.2f MiB/s compaction=%.2f s stalls=%u\n",
+            "growth=%.2f MiB/s compaction=%.2f s sync=%u stalls=%u\n",
             height, target_height, progress, m_last_blocks_per_second, eta_seconds / 60,
             m_last_additions_per_second, m_last_deletions_per_second,
             static_cast<double>(m_window_block_us) / m_window_blocks / 1'000,
@@ -500,7 +501,7 @@ void UtreexoIndex::MaybeLogPerformance(int height)
             cache_hit_percent, cache_hits, cache_lookups, node_reads, leaf_reads,
             node_writes, leaf_writes, static_cast<double>(forest.disk_bytes) / (1ULL << 30),
             m_last_db_growth_bytes_per_second / (1ULL << 20),
-            static_cast<double>(compaction_us) / 1'000'000, write_stalls);
+            static_cast<double>(compaction_us) / 1'000'000, sync_writes, write_stalls);
 
     m_window_started = now;
     m_window_blocks = 0;
@@ -566,6 +567,12 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
                 m_checkpoint->height);
     }
     if (!ReconcileForest(block)) return false;
+    // The BaseIndex locator may already describe this reconciled tip. Make
+    // the Forest durable before pruning recovery records from the other DB.
+    if (const auto flushed{m_forest->Flush()}; !flushed) {
+        LogError("Cannot flush reconciled %s Forest: %s", GetName(), flushed.error());
+        return false;
+    }
 
     if (block) {
         CurrentRecord current;
@@ -776,6 +783,12 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 {
     LOCK(m_mutex);
+    // Publish the BaseIndex locator only after every Forest node, leaf, undo,
+    // and tip update it refers to is durable in the separate Forest DB.
+    if (const auto flushed{m_forest->Flush()}; !flushed) {
+        LogError("Cannot flush %s Forest before index commit: %s", GetName(), flushed.error());
+        return false;
+    }
     if (IsArchive()) {
         if (const auto committed{m_proof_store->Commit()}; !committed) {
             LogError("Cannot commit %s proof archive: %s", GetName(), committed.error());

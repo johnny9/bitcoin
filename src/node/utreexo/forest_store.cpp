@@ -390,6 +390,7 @@ private:
         m_db->WriteBatch(batch, sync);
         const uint64_t elapsed{ElapsedMicros(start)};
         ++m_stats.write_batches;
+        if (sync) ++m_stats.sync_batches;
         m_stats.db_write_total_us += elapsed;
         m_stats.db_write_max_us = std::max(m_stats.db_write_max_us, elapsed);
         if (elapsed >= static_cast<uint64_t>(
@@ -905,6 +906,22 @@ public:
         }
     }
 
+    util::Expected<void, std::string> Flush()
+    {
+        try {
+            // A synchronous marker rewrite also flushes every earlier
+            // non-synchronous node, leaf, and undo batch in this LevelDB WAL.
+            CDBBatch batch(*m_db);
+            batch.Write(DB_FORMAT, FOREST_STORE_FORMAT);
+            batch.Write(DB_METADATA, m_metadata);
+            batch.Write(DB_RECORDING, m_recording);
+            WriteBatchTimed(batch, /*sync=*/true);
+            return {};
+        } catch (const std::exception& e) {
+            return util::Unexpected{std::string{"flushing Forest store failed: "} + e.what()};
+        }
+    }
+
     util::Expected<kernel::utreexo::Proof, ForestError> Prove(
         std::span<const kernel::utreexo::Hash> leaves) const
     {
@@ -1286,6 +1303,7 @@ ForestStore::ForestStore(const fs::path& path, size_t cache_size, bool memory, b
 ForestStore::~ForestStore() = default;
 
 util::Expected<void, std::string> ForestStore::Load() { return m_impl->Load(); }
+util::Expected<void, std::string> ForestStore::Flush() { return m_impl->Flush(); }
 
 const kernel::utreexo::Stump& ForestStore::GetStump() const { return m_impl->GetStump(); }
 uint64_t ForestStore::GetNumLeaves() const { return m_impl->GetNumLeaves(); }

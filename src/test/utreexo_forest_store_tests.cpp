@@ -144,6 +144,9 @@ BOOST_FIXTURE_TEST_CASE(persist_prove_and_rewind, BasicTestingSetup)
         BOOST_CHECK(store.GetBlockHash() == second_hash);
         BOOST_CHECK_EQUAL(store.GetHeight(), 1);
         BOOST_CHECK_EQUAL(store.LeafCount(), leaves.size() - deletions.size() + additions.size());
+        const uint64_t sync_batches{store.GetStats().sync_batches};
+        BOOST_REQUIRE(store.Flush().has_value());
+        BOOST_CHECK_EQUAL(store.GetStats().sync_batches, sync_batches + 1);
     }
 
     {

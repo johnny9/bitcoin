@@ -30,6 +30,7 @@ struct ForestStoreStats {
     uint64_t node_writes{0};
     uint64_t leaf_writes{0};
     uint64_t write_batches{0};
+    uint64_t sync_batches{0};
     uint64_t write_stalls{0};
     uint64_t apply_calls{0};
     uint64_t apply_total_us{0};
@@ -83,6 +84,9 @@ public:
 
     /** Load metadata and root records without materializing the Forest. */
     util::Expected<void, std::string> Load();
+
+    /** Durably flush all preceding Forest updates before another store publishes their tip. */
+    util::Expected<void, std::string> Flush();
 
     const kernel::utreexo::Stump& GetStump() const;
     uint64_t GetNumLeaves() const;

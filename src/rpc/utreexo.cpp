@@ -255,6 +255,7 @@ RPCMethod getutreexoinfo()
                     {RPCResult::Type::NUM, "node_writes", "Node records written or erased"},
                     {RPCResult::Type::NUM, "leaf_writes", "Leaf-position records written or erased"},
                     {RPCResult::Type::NUM, "write_batches", "Atomic Forest database batches"},
+                    {RPCResult::Type::NUM, "sync_batches", "Forest durability-barrier batches"},
                     {RPCResult::Type::NUM, "write_stalls", "Forest batches taking at least 100 milliseconds"},
                 }},
                 {RPCResult::Type::OBJ, "latency_ms", "Cumulative Forest operation latency", {
@@ -373,6 +374,7 @@ RPCMethod getutreexoinfo()
             io.pushKV("node_writes", stats.node_writes);
             io.pushKV("leaf_writes", stats.leaf_writes);
             io.pushKV("write_batches", stats.write_batches);
+            io.pushKV("sync_batches", stats.sync_batches);
             io.pushKV("write_stalls", stats.write_stalls);
             forest.pushKV("io", std::move(io));
 
