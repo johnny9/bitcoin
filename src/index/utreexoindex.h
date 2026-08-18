@@ -8,18 +8,30 @@
 #include <index/base.h>
 #include <interfaces/chain.h>
 #include <kernel/utreexo/hash.h>
+#include <kernel/utreexo/leaf.h>
+#include <kernel/utreexo/proof.h>
 #include <node/utreexo/forest_store.h>
+#include <primitives/transaction.h>
+#include <sync.h>
 #include <uint256.h>
+#include <util/expected.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 class CBlockIndex;
 
 inline constexpr const char* DEFAULT_UTREEXO_MODE{"0"};
+inline constexpr size_t UTREEXO_PROOF_RETENTION{288};
+
+enum class UtreexoMode {
+    ROOTS,
+    BRIDGE,
+};
 
 struct UtreexoState {
     uint64_t num_leaves{0};
@@ -28,15 +40,34 @@ struct UtreexoState {
     bool operator==(const UtreexoState&) const = default;
 };
 
+struct UtreexoBlockProof {
+    uint256 block_hash;
+    int height{0};
+    UtreexoState parent_state;
+    UtreexoState state;
+    kernel::utreexo::Proof proof;
+    std::vector<kernel::utreexo::LeafData> leaf_data;
+};
+
+struct UtreexoTxProof {
+    uint256 block_hash;
+    UtreexoState state;
+    kernel::utreexo::Proof proof;
+    std::vector<std::optional<kernel::utreexo::LeafData>> inputs;
+};
+
 /**
  * Index validated blocks into the Utreexo accumulator and retain the Stump at
- * every indexed block. This root-only mode does not yet serve proofs.
+ * every indexed block. Bridge mode additionally exposes current and retained
+ * block proofs while roots mode keeps proof serving disabled.
  */
 class UtreexoIndex final : public BaseIndex
 {
 private:
     std::unique_ptr<BaseIndex::DB> m_db;
     std::unique_ptr<node::utreexo::ForestStore> m_forest;
+    const UtreexoMode m_mode;
+    mutable Mutex m_mutex;
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
     bool AllowPrune() const override { return true; }
@@ -50,11 +81,17 @@ protected:
 
 public:
     explicit UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
-                          bool f_memory = false, bool f_wipe = false);
+                          bool f_memory = false, bool f_wipe = false,
+                          UtreexoMode mode = UtreexoMode::ROOTS);
 
     interfaces::Chain::NotifyOptions CustomOptions() override;
 
+    bool IsBridge() const { return m_mode == UtreexoMode::BRIDGE; }
+    std::optional<uint256> GetCurrentBlockHash() const;
+    std::optional<UtreexoState> GetCurrentState() const;
     std::optional<UtreexoState> LookUpState(const CBlockIndex& block_index) const;
+    std::optional<UtreexoBlockProof> LookUpProof(const CBlockIndex& block_index) const;
+    util::Expected<UtreexoTxProof, std::string> ProveTransaction(const CTransaction& tx) const;
 };
 
 extern std::unique_ptr<UtreexoIndex> g_utreexo_index;

@@ -561,7 +561,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #endif
     argsman.AddArg("-txindex", strprintf("Maintain a full transaction index, used by the getrawtransaction rpc call (default: %u)", DEFAULT_TXINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain recent proofs and enable proof RPCs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
                  strprintf("Maintain an index of compact filters by block (default: %s, values: %s).", DEFAULT_BLOCKFILTERINDEX, ListBlockFilterTypes()) +
                  " If <type> is not supplied or if <type> = 1, indexes for all known types are enabled.",
@@ -1025,8 +1025,8 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     }
 
     const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
-    if (utreexo_mode != "0" && utreexo_mode != "roots") {
-        return InitError(strprintf(_("Unknown -utreexo mode '%s'. Supported modes are 0 and roots."), utreexo_mode));
+    if (utreexo_mode != "0" && utreexo_mode != "roots" && utreexo_mode != "bridge") {
+        return InitError(strprintf(_("Unknown -utreexo mode '%s'. Supported modes are 0, roots, and bridge."), utreexo_mode));
     }
 
     // Signal NODE_P2P_V2 if BIP324 v2 transport is enabled.
@@ -1961,8 +1961,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         node.indexes.emplace_back(g_coin_stats_index.get());
     }
 
-    if (args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE) == "roots") {
-        g_utreexo_index = std::make_unique<UtreexoIndex>(interfaces::MakeChain(node), /*cache_size=*/0, false, do_reindex);
+    const std::string utreexo_mode{args.GetArg("-utreexo", DEFAULT_UTREEXO_MODE)};
+    if (utreexo_mode == "roots" || utreexo_mode == "bridge") {
+        g_utreexo_index = std::make_unique<UtreexoIndex>(
+            interfaces::MakeChain(node), /*cache_size=*/0, false, do_reindex,
+            utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS);
         node.indexes.emplace_back(g_utreexo_index.get());
     }
 

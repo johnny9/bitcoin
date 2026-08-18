@@ -47,11 +47,11 @@ class UtreexoIndexTest(BitcoinTestFramework):
         self.restart_node(0, ["-utreexo=roots"])
         self.wait_for_index()
 
-        self.log.info("Reject bridge mode until proof serving is implemented")
+        self.log.info("Reject an unknown Utreexo mode")
         self.stop_node(0)
         node.assert_start_raises_init_error(
-            extra_args=["-utreexo=bridge"],
-            expected_msg="Error: Unknown -utreexo mode 'bridge'. Supported modes are 0 and roots.",
+            extra_args=["-utreexo=invalid"],
+            expected_msg="Error: Unknown -utreexo mode 'invalid'. Supported modes are 0, roots, and bridge.",
         )
 
 

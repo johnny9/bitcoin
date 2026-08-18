@@ -5,6 +5,7 @@
 #include <index/utreexoindex.h>
 
 #include <chain.h>
+#include <coins.h>
 #include <common/args.h>
 #include <dbwrapper.h>
 #include <index/db_key.h>
@@ -15,10 +16,12 @@
 #include <node/utreexo/block_delta.h>
 #include <node/utreexo/forest_store.h>
 #include <primitives/block.h>
+#include <primitives/transaction.h>
 #include <serialize.h>
 #include <uint256.h>
 #include <util/fs.h>
 #include <util/log.h>
+#include <txmempool.h>
 
 #include <cassert>
 #include <cstddef>
@@ -26,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,7 +38,11 @@ namespace {
 
 constexpr uint8_t DB_FORMAT{'V'};
 constexpr uint8_t DB_CURRENT{'U'};
+constexpr uint8_t DB_PROOF{'P'};
 constexpr uint32_t INDEX_FORMAT{1};
+// Keep a second public retention window so every advertised proof remains
+// available across any reorg Core guarantees to retain block data for.
+constexpr size_t PROOF_STORAGE_WINDOW{UTREEXO_PROOF_RETENTION * 2};
 
 struct StumpRecord {
     uint64_t num_leaves{0};
@@ -58,6 +66,31 @@ struct CurrentRecord {
     SERIALIZE_METHODS(CurrentRecord, obj) { READWRITE(obj.block_hash, obj.state); }
 };
 
+struct LeafRecord {
+    uint256 block_hash;
+    COutPoint outpoint;
+    uint32_t height{0};
+    bool is_coinbase{false};
+    uint64_t amount{0};
+    CScript script_pub_key;
+
+    SERIALIZE_METHODS(LeafRecord, obj)
+    {
+        READWRITE(obj.block_hash, obj.outpoint, obj.height, obj.is_coinbase,
+                  obj.amount, obj.script_pub_key);
+    }
+};
+
+struct ProofRecord {
+    std::vector<uint64_t> targets;
+    std::vector<kernel::utreexo::Hash> hashes;
+    std::vector<LeafRecord> leaves;
+
+    SERIALIZE_METHODS(ProofRecord, obj) { READWRITE(obj.targets, obj.hashes, obj.leaves); }
+};
+
+auto ProofKey(const uint256& hash) { return std::pair{DB_PROOF, hash}; }
+
 StumpRecord ToRecord(const kernel::utreexo::Stump& stump)
 {
     return StumpRecord{.num_leaves = stump.num_leaves, .roots = stump.roots};
@@ -73,6 +106,35 @@ bool Matches(const kernel::utreexo::Stump& stump, const StumpRecord& record)
     return stump.num_leaves == record.num_leaves && stump.roots == record.roots;
 }
 
+kernel::utreexo::Stump ToStump(const StumpRecord& record)
+{
+    return kernel::utreexo::Stump{.num_leaves = record.num_leaves, .roots = record.roots};
+}
+
+LeafRecord ToRecord(const kernel::utreexo::LeafData& leaf)
+{
+    return LeafRecord{
+        .block_hash = leaf.block_hash,
+        .outpoint = leaf.outpoint,
+        .height = leaf.height,
+        .is_coinbase = leaf.is_coinbase,
+        .amount = leaf.amount,
+        .script_pub_key = leaf.script_pub_key,
+    };
+}
+
+kernel::utreexo::LeafData ToLeaf(const LeafRecord& leaf)
+{
+    return kernel::utreexo::LeafData{
+        .block_hash = leaf.block_hash,
+        .outpoint = leaf.outpoint,
+        .height = leaf.height,
+        .is_coinbase = leaf.is_coinbase,
+        .amount = leaf.amount,
+        .script_pub_key = leaf.script_pub_key,
+    };
+}
+
 std::vector<kernel::utreexo::Hash> HashLeaves(const std::vector<kernel::utreexo::LeafData>& leaves)
 {
     std::vector<kernel::utreexo::Hash> hashes;
@@ -86,8 +148,8 @@ std::vector<kernel::utreexo::Hash> HashLeaves(const std::vector<kernel::utreexo:
 std::unique_ptr<UtreexoIndex> g_utreexo_index;
 
 UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
-                           bool f_memory, bool f_wipe)
-    : BaseIndex(std::move(chain), "utreexo", "utreexoidx")
+                           bool f_memory, bool f_wipe, UtreexoMode mode)
+    : BaseIndex(std::move(chain), "utreexo", "utreexoidx"), m_mode{mode}
 {
     const fs::path path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};
     fs::create_directories(path);
@@ -163,6 +225,7 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
 
 bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
 {
+    LOCK(m_mutex);
     uint32_t format;
     const bool have_format{m_db->Read(DB_FORMAT, format)};
     if ((have_format && format != INDEX_FORMAT) || (!have_format && block)) {
@@ -193,6 +256,7 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
 
 bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 {
+    LOCK(m_mutex);
     assert(block.data);
     assert(block.undo_data);
 
@@ -240,11 +304,31 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
     entry.state = ToRecord(m_forest->GetStump());
 
     m_db->Write(index_util::DBHeightKey(block.height), std::pair{block.hash, entry});
+    ProofRecord proof_record{
+        .targets = applied->targets,
+        .hashes = applied->hashes,
+        .leaves = {},
+    };
+    proof_record.leaves.reserve(delta->deletions.size());
+    for (const auto& leaf : delta->deletions) proof_record.leaves.push_back(ToRecord(leaf));
+    m_db->Write(ProofKey(block.hash), proof_record);
+
+    if (block.height >= static_cast<int>(PROOF_STORAGE_WINDOW)) {
+        uint256 expired_hash;
+        const int expired_height{block.height - static_cast<int>(PROOF_STORAGE_WINDOW)};
+        if (!m_chain->findAncestorByHeight(
+                block.hash, expired_height, interfaces::FoundBlock().hash(expired_hash))) {
+            LogError("Cannot find expired %s proof at height %d", GetName(), expired_height);
+            return false;
+        }
+        m_db->Erase(ProofKey(expired_hash));
+    }
     return true;
 }
 
 bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 {
+    LOCK(m_mutex);
     batch.Write(DB_FORMAT, INDEX_FORMAT);
     batch.Write(DB_CURRENT, CurrentRecord{
         .block_hash = m_forest->GetBlockHash(),
@@ -255,6 +339,7 @@ bool UtreexoIndex::CustomCommit(CDBBatch& batch)
 
 bool UtreexoIndex::CustomRemove(const interfaces::BlockInfo& block)
 {
+    LOCK(m_mutex);
     if (m_forest->GetBlockHash() != block.hash) {
         LogError("Cannot remove unexpected %s tip %s", GetName(), block.hash.ToString());
         return false;
@@ -298,4 +383,136 @@ std::optional<UtreexoState> UtreexoIndex::LookUpState(const CBlockIndex& block_i
         return std::nullopt;
     }
     return ToState(entry.state);
+}
+
+std::optional<UtreexoState> UtreexoIndex::GetCurrentState() const
+{
+    LOCK(m_mutex);
+    return UtreexoState{
+        .num_leaves = m_forest->GetStump().num_leaves,
+        .roots = m_forest->GetStump().roots,
+    };
+}
+
+std::optional<uint256> UtreexoIndex::GetCurrentBlockHash() const
+{
+    LOCK(m_mutex);
+    if (m_forest->GetBlockHash().IsNull()) return std::nullopt;
+    return m_forest->GetBlockHash();
+}
+
+std::optional<UtreexoBlockProof> UtreexoIndex::LookUpProof(
+    const CBlockIndex& block_index) const
+{
+    if (!IsBridge()) return std::nullopt;
+
+    ProofRecord proof_record;
+    if (!m_db->Read(ProofKey(block_index.GetBlockHash()), proof_record)) return std::nullopt;
+    BlockRecord block_record;
+    if (!index_util::LookUpOne(
+            *m_db, interfaces::BlockRef{block_index.GetBlockHash(), block_index.nHeight}, block_record)) {
+        return std::nullopt;
+    }
+
+    StumpRecord parent_record;
+    if (block_index.nHeight > 0) {
+        if (block_index.pprev == nullptr) return std::nullopt;
+        BlockRecord previous;
+        if (!index_util::LookUpOne(*m_db,
+                interfaces::BlockRef{block_index.pprev->GetBlockHash(), block_index.nHeight - 1},
+                previous)) {
+            return std::nullopt;
+        }
+        parent_record = std::move(previous.state);
+    }
+
+    std::vector<kernel::utreexo::LeafData> leaves;
+    leaves.reserve(proof_record.leaves.size());
+    for (const auto& leaf : proof_record.leaves) leaves.push_back(ToLeaf(leaf));
+    const std::vector<kernel::utreexo::Hash> deletions{HashLeaves(leaves)};
+    const kernel::utreexo::Proof proof{
+        .targets = std::move(proof_record.targets),
+        .hashes = std::move(proof_record.hashes),
+    };
+    const auto updated{ToStump(parent_record).Update(deletions, block_record.additions, proof)};
+    if (!updated || !Matches(*updated, block_record.state)) return std::nullopt;
+
+    return UtreexoBlockProof{
+        .block_hash = block_index.GetBlockHash(),
+        .height = block_index.nHeight,
+        .parent_state = ToState(parent_record),
+        .state = ToState(block_record.state),
+        .proof = proof,
+        .leaf_data = std::move(leaves),
+    };
+}
+
+util::Expected<UtreexoTxProof, std::string> UtreexoIndex::ProveTransaction(
+    const CTransaction& tx) const
+{
+    if (!IsBridge()) return util::Unexpected{std::string{"Utreexo bridge mode is not enabled"}};
+    if (tx.IsCoinBase()) return util::Unexpected{std::string{"coinbase transactions have no input proof"}};
+
+    for (int attempt{0}; attempt < 3; ++attempt) {
+        const std::optional<int> tip_height{m_chain->getHeight()};
+        if (!tip_height) return util::Unexpected{std::string{"active chain has no tip"}};
+        const uint256 tip_hash{m_chain->getBlockHash(*tip_height)};
+
+        std::map<COutPoint, Coin> coins;
+        for (const CTxIn& input : tx.vin) coins.try_emplace(input.prevout);
+        m_chain->findCoins(coins);
+
+        std::vector<std::optional<kernel::utreexo::LeafData>> inputs;
+        std::vector<kernel::utreexo::Hash> confirmed_hashes;
+        inputs.reserve(tx.vin.size());
+        confirmed_hashes.reserve(tx.vin.size());
+        bool retry{false};
+        for (const CTxIn& input : tx.vin) {
+            const Coin& coin{coins.at(input.prevout)};
+            if (coin.IsSpent()) {
+                return util::Unexpected{std::string{"input coin not found: "} + input.prevout.ToString()};
+            }
+            if (coin.nHeight == MEMPOOL_HEIGHT) {
+                inputs.emplace_back(std::nullopt);
+                continue;
+            }
+            if (coin.nHeight > static_cast<uint32_t>(*tip_height) || coin.out.nValue < 0) {
+                retry = true;
+                break;
+            }
+            kernel::utreexo::LeafData leaf{
+                .block_hash = m_chain->getBlockHash(coin.nHeight),
+                .outpoint = input.prevout,
+                .height = coin.nHeight,
+                .is_coinbase = coin.IsCoinBase(),
+                .amount = static_cast<uint64_t>(coin.out.nValue),
+                .script_pub_key = coin.out.scriptPubKey,
+            };
+            confirmed_hashes.push_back(kernel::utreexo::HashLeaf(leaf));
+            inputs.emplace_back(std::move(leaf));
+        }
+        const std::optional<int> current_height{m_chain->getHeight()};
+        if (retry || !current_height || *current_height != *tip_height ||
+            m_chain->getBlockHash(*current_height) != tip_hash) {
+            continue;
+        }
+
+        LOCK(m_mutex);
+        if (m_forest->GetBlockHash() != tip_hash) continue;
+        const auto proof{m_forest->Prove(confirmed_hashes)};
+        if (!proof) {
+            return util::Unexpected{std::string{"cannot prove transaction inputs: "} +
+                                    std::string{node::utreexo::ForestErrorString(proof.error())}};
+        }
+        return UtreexoTxProof{
+            .block_hash = tip_hash,
+            .state = UtreexoState{
+                .num_leaves = m_forest->GetStump().num_leaves,
+                .roots = m_forest->GetStump().roots,
+            },
+            .proof = *proof,
+            .inputs = std::move(inputs),
+        };
+    }
+    return util::Unexpected{std::string{"active chain changed while constructing proof"}};
 }

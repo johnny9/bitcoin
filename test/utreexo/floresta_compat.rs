@@ -6,10 +6,10 @@ use std::env;
 use std::fs;
 use std::str::FromStr;
 
-use bitcoin::consensus::Encodable;
+use bitcoin::consensus::{self, Encodable};
 use bitcoin::hashes::Hash as _;
 use bitcoin::hashes::sha256;
-use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, TxOut, Txid};
+use bitcoin::{Amount, Block, BlockHash, OutPoint, ScriptBuf, TxOut, Txid};
 use floresta_chain::LeafData;
 use floresta_chain::pruned_utreexo::consensus::Consensus;
 use rustreexo::mem_forest::MemForest;
@@ -94,6 +94,47 @@ struct DifferentialVector {
     additions: Vec<String>,
     expected_num_leaves: u64,
     expected_roots: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeState {
+    num_leaves: u64,
+    roots: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeProof {
+    targets: Vec<u64>,
+    hashes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeLeaf {
+    blockhash: String,
+    txid: String,
+    vout: u32,
+    height: u32,
+    coinbase: bool,
+    header_code: u32,
+    amount: u64,
+    script_pub_key: String,
+    leaf_hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeResponse {
+    blockhash: String,
+    height: u32,
+    parent_state: BridgeState,
+    state: BridgeState,
+    proof: BridgeProof,
+    leaf_data: Vec<BridgeLeaf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeFixture {
+    block: String,
+    response: BridgeResponse,
 }
 
 fn hash_preimage(preimage: u8) -> BitcoinNodeHash {
@@ -420,11 +461,79 @@ fn generate_differential_vectors(path: &str) -> Result<usize, String> {
     Ok(vectors.len())
 }
 
+fn check_bridge_proof(path: &str) -> Result<usize, String> {
+    let fixture = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let fixture: BridgeFixture =
+        serde_json::from_str(&fixture).map_err(|error| error.to_string())?;
+    let block_bytes = hex::decode(&fixture.block).map_err(|error| error.to_string())?;
+    let block: Block = consensus::deserialize(&block_bytes).map_err(|error| error.to_string())?;
+    if block.block_hash().to_string() != fixture.response.blockhash {
+        return Err("Core RPC block hash does not match the serialized block".to_owned());
+    }
+
+    let mut deletions = Vec::with_capacity(fixture.response.leaf_data.len());
+    for response_leaf in fixture.response.leaf_data {
+        let expected_header = (response_leaf.height << 1) | u32::from(response_leaf.coinbase);
+        if response_leaf.header_code != expected_header {
+            return Err("Core RPC leaf header code is inconsistent".to_owned());
+        }
+        let leaf = LeafData {
+            block_hash: BlockHash::from_str(&response_leaf.blockhash)
+                .map_err(|error| error.to_string())?,
+            prevout: OutPoint {
+                txid: Txid::from_str(&response_leaf.txid).map_err(|error| error.to_string())?,
+                vout: response_leaf.vout,
+            },
+            header_code: response_leaf.header_code,
+            utxo: TxOut {
+                value: Amount::from_sat(response_leaf.amount),
+                script_pubkey: ScriptBuf::from_bytes(
+                    hex::decode(&response_leaf.script_pub_key)
+                        .map_err(|error| error.to_string())?,
+                ),
+            },
+        };
+        let leaf_hash = leaf._get_leaf_hashes();
+        if hex::encode(leaf_hash.to_byte_array()) != response_leaf.leaf_hash {
+            return Err("Floresta leaf hash differs from the Core RPC leaf hash".to_owned());
+        }
+        deletions.push(leaf_hash);
+    }
+
+    let parent = Stump {
+        leaves: fixture.response.parent_state.num_leaves,
+        roots: parse_hashes(&fixture.response.parent_state.roots)?,
+    };
+    let proof = Proof::new(
+        fixture.response.proof.targets,
+        parse_hashes(&fixture.response.proof.hashes)?,
+    );
+    let updated = Consensus::update_acc(
+        &parent,
+        &block,
+        fixture.response.height,
+        proof,
+        deletions,
+    )
+    .map_err(|error| error.to_string())?;
+    if updated.leaves != fixture.response.state.num_leaves
+        || hash_strings(&updated.roots) != fixture.response.state.roots
+    {
+        return Err("Floresta's updated Stump differs from the Core RPC state".to_owned());
+    }
+    Ok(1)
+}
+
 fn main() -> Result<(), String> {
     let arguments: Vec<_> = env::args().collect();
+    if arguments.len() == 3 && arguments[1] == "--bridge-proof" {
+        let proof_count = check_bridge_proof(&arguments[2])?;
+        println!("Floresta compatibility: {proof_count} Core bridge proof passed");
+        return Ok(());
+    }
     if arguments.len() != 4 {
         return Err(
-            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <differential-output.json>"
+            "usage: floresta_compat <utreexo_leaf.json> <utreexo_stump.json> <differential-output.json>\n       floresta_compat --bridge-proof <core-rpc-fixture.json>"
                 .to_owned(),
         );
     }

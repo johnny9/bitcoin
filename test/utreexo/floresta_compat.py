@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -115,6 +116,11 @@ def main() -> None:
         type=Path,
         help="test_bitcoin binary; defaults to build-utreexo/bin/test_bitcoin",
     )
+    parser.add_argument(
+        "--functional-config",
+        type=Path,
+        help="run the bridge RPC functional test and consume its live proof with Floresta",
+    )
     args = parser.parse_args()
 
     repository = Path(__file__).resolve().parents[2]
@@ -165,6 +171,22 @@ def main() -> None:
             ],
             env=environment,
         )
+
+        if args.functional_config:
+            checker_binary = target_dir / "debug" / "bitcoin-core-floresta-compat"
+            if not checker_binary.is_file():
+                raise SystemExit(f"Floresta checker binary not found at {checker_binary}")
+            environment["UTREEXO_FLORESTA_CHECKER"] = str(checker_binary)
+            run(
+                [
+                    sys.executable,
+                    str(repository / "test" / "functional" / "feature_utreexo_rpc.py"),
+                    f"--configfile={args.functional_config.resolve()}",
+                    f"--tmpdir={temp_dir / 'functional'}",
+                    f"--cachedir={temp_dir / 'cache'}",
+                ],
+                env=environment,
+            )
 
     print(f"Validated against Floresta {revision}")
 

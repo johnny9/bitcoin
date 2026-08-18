@@ -104,7 +104,7 @@ Go serializer. `utreexo_stump.json` records both encodings for the same state. I
 tests compare accumulator semantics, proof positions, roots, and both explicitly named disk
 encodings instead of treating one client's private storage bytes as a wire format.
 
-## Root-only index state
+## Index and Forest state
 
 `-utreexo=roots` enables a `BaseIndex` that requests block undo data. For each validated block,
 it reconstructs spent `LeafData` from the transaction outpoint and `CBlockUndo` coin, resolves
@@ -142,5 +142,37 @@ format version and the committed `(block hash, Stump)` marker remain in the same
 `BaseIndex` best-block locator, so reconciliation finishes by checking both stores describe the
 same committed state.
 
-P2P message IDs, service bits, proof compression, AssumeUtreexo checkpoints, and storage
-formats for proof-serving RPC responses are deliberately outside this initial profile.
+## Bridge mode and RPC compatibility
+
+`-utreexo=bridge` uses the same validated-chain index and durable Forest, and enables proof
+serving only after the index has caught up to Core's validated active-chain tip. It does not
+change Core's UTXO set, mempool validation, block validation, or mining behavior.
+
+The bridge stores each indexed block's canonical deletion targets, sibling hashes, and full
+committed deletion leaves. It exposes:
+
+- `getutreexoinfo` for mode, sync, Forest tip, Stump, and retention status;
+- `getutreexoroots` for the Stump after an active-chain block;
+- `getutreexoproof` for a retained block proof and full deletion leaves;
+- `getutreexotxproof` for a proof of a raw transaction's confirmed inputs, with unconfirmed
+  inputs explicitly marked; and
+- `verifyutreexoproof` for bounded independent proof verification and Stump updates.
+
+Accumulator hashes in these RPCs are hex encoded in serialization order. User-facing block
+hashes and transaction IDs retain Bitcoin's usual display order. Block proof consumers derive
+addition hashes from the Bitcoin block; additions are not a new Bitcoin block commitment.
+
+The public retention guarantee is the most recent 288 active-chain block proofs. Internally the
+bridge keeps a second 288-block window so the advertised window remains available through a
+reorganization as deep as Core's minimum retained block-data window. Proof lookup first requires
+the requested block to be on the active chain and then replays the stored deletion proof and the
+block's addition hashes against the parent Stump; inconsistent records are never returned.
+
+`test/utreexo/floresta_compat.py --functional-config=<config.ini>` starts the functional bridge
+test, obtains a real Core-generated block and RPC proof, and passes both to the pinned Floresta
+revision. Floresta reconstructs and hashes every full leaf, derives additions from the serialized
+Bitcoin block, verifies the proof with rustreexo, updates its production Stump, and compares the
+resulting leaf count and roots with Core's response.
+
+P2P message IDs, service bits, compact proof-leaf compression, AssumeUtreexo checkpoints, and
+permanent wire encodings remain outside this experimental RPC-first bridge profile.

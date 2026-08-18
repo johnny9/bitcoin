@@ -44,6 +44,7 @@ BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
     BOOST_REQUIRE(genesis_state);
     BOOST_CHECK_EQUAL(genesis_state->num_leaves, 0U);
     BOOST_CHECK(genesis_state->roots.empty());
+    BOOST_CHECK(!index.LookUpProof(*genesis));
 
     kernel::utreexo::Stump expected;
     for (size_t height{1}; height < chain.size(); ++height) {
@@ -83,6 +84,40 @@ BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
     const auto restarted_state{index.LookUpState(*tip)};
     BOOST_REQUIRE(restarted_state);
     BOOST_CHECK(*restarted_state == *tip_state);
+    index.Stop();
+}
+
+BOOST_FIXTURE_TEST_CASE(bridge_block_proofs, TestChain100Setup)
+{
+    UtreexoIndex index{interfaces::MakeChain(m_node), 1_MiB, /*f_memory=*/true,
+                       /*f_wipe=*/false, UtreexoMode::BRIDGE};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+
+    std::vector<const CBlockIndex*> chain;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip{m_node.chainman->ActiveChain().Tip()};
+        for (int height{0}; height <= tip->nHeight; ++height) {
+            chain.push_back(m_node.chainman->ActiveChain()[height]);
+        }
+    }
+
+    UtreexoState parent;
+    for (const CBlockIndex* block : chain) {
+        const auto proof{index.LookUpProof(*block)};
+        const auto state{index.LookUpState(*block)};
+        BOOST_REQUIRE(proof);
+        BOOST_REQUIRE(state);
+        BOOST_CHECK(proof->block_hash == block->GetBlockHash());
+        BOOST_CHECK_EQUAL(proof->height, block->nHeight);
+        BOOST_CHECK(proof->parent_state == parent);
+        BOOST_CHECK(proof->state == *state);
+        BOOST_CHECK(proof->proof.targets.empty());
+        BOOST_CHECK(proof->proof.hashes.empty());
+        BOOST_CHECK(proof->leaf_data.empty());
+        parent = *state;
+    }
     index.Stop();
 }
 

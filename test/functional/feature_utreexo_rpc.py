@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or https://opensource.org/license/mit-license.php.
+"""Exercise Utreexo bridge block/current proofs, verification, restart, and reorg behavior."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.wallet import MiniWallet
+
+
+class UtreexoRPCTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.setup_clean_chain = True
+        self.num_nodes = 1
+        self.extra_args = [["-utreexo=bridge"]]
+
+    def wait_for_index(self):
+        self.wait_until(lambda: self.nodes[0].getindexinfo()["utreexo"]["synced"])
+
+    @staticmethod
+    def verify_response(node, state, proof, leaf_hashes):
+        return node.verifyutreexoproof(
+            state["num_leaves"],
+            state["roots"],
+            leaf_hashes,
+            proof["targets"],
+            proof["hashes"],
+        )
+
+    def run_test(self):
+        node = self.nodes[0]
+        wallet = MiniWallet(node)
+
+        self.log.info("Build the bridge and inspect current roots")
+        self.generate(wallet, COINBASE_MATURITY + 1)
+        self.wait_for_index()
+        info = node.getutreexoinfo()
+        assert_equal(info["mode"], "bridge")
+        assert_equal(info["serving"], True)
+        assert_equal(info["best_block_height"], node.getblockcount())
+        assert_equal(info["best_block_hash"], node.getbestblockhash())
+        roots = node.getutreexoroots(node.getblockcount())
+        assert_equal(roots["blockhash"], node.getbestblockhash())
+        assert_equal(roots["state"], info["state"])
+
+        self.log.info("Generate and independently verify a current transaction proof")
+        transaction = wallet.create_self_transfer(confirmed_only=True)
+        tx_proof = node.getutreexotxproof(transaction["hex"])
+        assert_equal(tx_proof["blockhash"], node.getbestblockhash())
+        assert_equal(len(tx_proof["inputs"]), 1)
+        assert_equal(tx_proof["inputs"][0]["confirmed"], True)
+        leaf_hash = tx_proof["inputs"][0]["leaf"]["leaf_hash"]
+        verified = self.verify_response(node, tx_proof["state"], tx_proof["proof"], [leaf_hash])
+        assert_equal(verified["valid"], True)
+        assert_raises_rpc_error(
+            -8,
+            "Too many values in root",
+            node.verifyutreexoproof,
+            0,
+            ["00" * 32] * 65,
+            [],
+            [],
+            [],
+        )
+        assert_raises_rpc_error(
+            -8,
+            "must be exactly 32 bytes",
+            node.verifyutreexoproof,
+            0,
+            ["00"],
+            [],
+            [],
+            [],
+        )
+
+        self.log.info("Mark unconfirmed inputs explicitly and omit them from the proof")
+        wallet.sendrawtransaction(from_node=node, tx_hex=transaction["hex"])
+        child = wallet.create_self_transfer(utxo_to_spend=transaction["new_utxo"])
+        child_proof = node.getutreexotxproof(child["hex"])
+        assert_equal(child_proof["inputs"][0]["confirmed"], False)
+        assert_equal(child_proof["proof"]["targets"], [])
+        assert_equal(child_proof["proof"]["hashes"], [])
+
+        mixed = wallet.create_self_transfer_multi(
+            utxos_to_spend=[
+                transaction["new_utxo"],
+                wallet.get_utxo(confirmed_only=True),
+            ],
+        )
+        mixed_proof = node.getutreexotxproof(mixed["hex"])
+        assert_equal(
+            [input_data["confirmed"] for input_data in mixed_proof["inputs"]],
+            [False, True],
+        )
+        mixed_verified = self.verify_response(
+            node,
+            mixed_proof["state"],
+            mixed_proof["proof"],
+            [mixed_proof["inputs"][1]["leaf"]["leaf_hash"]],
+        )
+        assert_equal(mixed_verified["valid"], True)
+
+        self.log.info("Retain a complete block proof with full committed leaf data")
+        self.generate(wallet, 1)
+        self.wait_for_index()
+        proof_block_hash = node.getbestblockhash()
+        block_proof = node.getutreexoproof(proof_block_hash)
+        assert_equal(block_proof["blockhash"], proof_block_hash)
+        assert_equal(len(block_proof["leaf_data"]), 1)
+        block_verified = self.verify_response(
+            node,
+            block_proof["parent_state"],
+            block_proof["proof"],
+            [leaf["leaf_hash"] for leaf in block_proof["leaf_data"]],
+        )
+        assert_equal(block_verified["valid"], True)
+
+        if checker := os.environ.get("UTREEXO_FLORESTA_CHECKER"):
+            self.log.info("Validate the Core block and proof with Floresta")
+            fixture = Path(self.options.tmpdir) / "core-utreexo-bridge-proof.json"
+            fixture.write_text(
+                json.dumps({
+                    "block": node.getblock(proof_block_hash, 0),
+                    "response": block_proof,
+                }),
+                encoding="utf8",
+            )
+            subprocess.run([checker, "--bridge-proof", fixture], check=True)
+
+        invalid_hashes = block_proof["proof"]["hashes"].copy()
+        if invalid_hashes:
+            invalid_hashes[0] = ("00" if invalid_hashes[0][:2] != "00" else "01") + invalid_hashes[0][2:]
+            invalid = node.verifyutreexoproof(
+                block_proof["parent_state"]["num_leaves"],
+                block_proof["parent_state"]["roots"],
+                [leaf["leaf_hash"] for leaf in block_proof["leaf_data"]],
+                block_proof["proof"]["targets"],
+                invalid_hashes,
+            )
+            assert_equal(invalid["valid"], False)
+
+        self.log.info("Reload the retained proof from disk")
+        self.restart_node(0, ["-utreexo=bridge"])
+        self.wait_for_index()
+        assert_equal(node.getutreexoproof(proof_block_hash), block_proof)
+
+        self.log.info("Refuse to serve a proof for a disconnected block")
+        stale_time = node.getblockheader(proof_block_hash)["time"]
+        node.invalidateblock(proof_block_hash)
+        node.setmocktime(stale_time + 600)
+        self.generate(wallet, 2)
+        self.wait_for_index()
+        assert_raises_rpc_error(
+            -8,
+            "Block is not in the active chain",
+            node.getutreexoproof,
+            proof_block_hash,
+        )
+
+        self.log.info("Keep the advertised proof window available across a 100-block reorg")
+        retention = node.getutreexoinfo()["proof_retention"]
+        self.generate(wallet, retention * 2)
+        self.wait_for_index()
+        old_tip = node.getblockcount()
+        for height in range(old_tip - retention + 1, old_tip + 1):
+            assert_equal(node.getutreexoproof(height)["height"], height)
+
+        invalidate_height = old_tip - 99
+        invalidated = node.getblockhash(invalidate_height)
+        replacement_time = node.getblockheader(invalidated)["time"] + 600
+        node.invalidateblock(invalidated)
+        node.setmocktime(replacement_time)
+        self.generate(wallet, 100)
+        self.wait_for_index()
+        assert_equal(node.getblockcount(), old_tip)
+        for height in range(old_tip - retention + 1, old_tip + 1):
+            assert_equal(node.getutreexoproof(height)["height"], height)
+
+        self.log.info("Keep root inspection available without bridge proof serving")
+        self.restart_node(0, ["-utreexo=roots"])
+        self.wait_for_index()
+        assert_equal(node.getutreexoinfo()["mode"], "roots")
+        node.getutreexoroots()
+        assert_raises_rpc_error(
+            -1,
+            "requires -utreexo=bridge",
+            node.getutreexoproof,
+            node.getbestblockhash(),
+        )
+
+
+if __name__ == "__main__":
+    UtreexoRPCTest(__file__).main()
