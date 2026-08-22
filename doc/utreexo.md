@@ -16,6 +16,11 @@ The initial implementation is based on:
 Any incompatible change in those drafts requires an explicit profile change and new
 cross-implementation vectors.
 
+Mainnet performance observations, optimization sequencing, and the proposed
+AssumeUtreexo export/import workflow are tracked in
+[Utreexo future work](utreexo-future-work.md). That work is gated on first proving the
+current implementation at the pinned mainnet checkpoint and serving compatible proofs.
+
 The safety checkpoints in this profile are copied from the pinned Floresta revision, not
 silently updated to a newer release. Mainnet is pinned at height 939,969 and default signet at
 height 296,870. The block hash, `NumLeaves`, and ordered roots are independently represented in
