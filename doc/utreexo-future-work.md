@@ -79,7 +79,62 @@ Build a replay benchmark covering low-, medium-, and high-density historical ran
 Run the same trace with representative `-utreexocache` sizes so cache tuning is not confused
 with an algorithm or storage-format improvement.
 
-### 2. Bounded dirty overlay and multi-block flush
+The harness should have three inputs, all carrying a format version, compatibility-profile
+identifier, deterministic seed, and checksum:
+
+- a small generated trace for unit tests and sub-minute local iteration;
+- a medium generated trace with a realistic live-set size and spend-age distribution for
+  cache-policy and write-coalescing comparisons; and
+- fixed mainnet block-delta ranges paired with read-only snapshots of the Forest at each
+  range's parent block for realistic disk benchmarks.
+
+Where the filesystem supports reflinks, clone the mainnet starting snapshot rather than copy
+it. Never benchmark a candidate against the only known-good Forest. Report warm-cache and
+cold-process results separately, and do not compare a warm candidate with a cold baseline.
+Normalize results by additions, deletions, and node mutations as well as by block, because
+block density varies substantially.
+
+Add a benchmark executable that emits one stable JSON record per run. At minimum it should
+include the source revision, storage-format version, scenario and seed, cache configuration,
+wall and CPU time, peak RSS, node and leaf reads/writes, cache hits/evictions, dirty-overlay
+high-water mark, flush counts and latency percentiles, LevelDB compaction bytes and stalls,
+final state digest, `NumLeaves`, and ordered roots. Keep the raw results so later changes can
+be compared against the original baseline rather than a recollection of it.
+
+### 2. Tiered hot/cold Forest
+
+The desired design is not simply "new leaves in RAM and old leaves on disk." A surviving old
+leaf can still move or acquire different ancestors as neighboring leaves are deleted, while a
+new output can remain unspent indefinitely. Age is useful only as a weak admission hint. The
+authoritative state must remain exact and recoverable on disk.
+
+Use one enforced memory budget divided among these tiers:
+
+- **Pinned structure:** roots, upper tree rows, current metadata, and state needed to publish
+  a proof are never evicted. The upper rows are small and are touched disproportionately.
+- **Dirty write-back overlay:** modified node records, leaf mappings, tombstones, and undo for
+  the unflushed block window remain resident until a durable flush.
+- **Protected hot set:** repeatedly read or mutated clean records are retained using a
+  scan-resistant policy such as segmented LRU/2Q or TinyLFU admission rather than a single
+  LRU queue.
+- **Probationary set:** new and first-seen records receive bounded temporary residency. A
+  second access or mutation promotes them; one-pass scans do not displace the protected set.
+- **Cold store:** clean lower-tree nodes and leaf-hash-to-node mappings remain available from
+  disk. Bloom filters should avoid unnecessary negative reads.
+
+Detect `HashAll`, verification, and other sequential walks and give them a separate scan
+window or bypass normal admission. Add a dedicated leaf-position cache because the current
+implementation sends every base leaf lookup to LevelDB. Use a compact/open-addressed cache
+representation rather than budgeting approximately 256 bytes for every serialized 57-byte
+node. Cache policy changes must never change roots, proof bytes, node identity, or persistence
+semantics.
+
+Evaluate policies from recorded access traces before integrating them. Compare plain LRU,
+segmented LRU/2Q, and TinyLFU-style admission at identical byte budgets. Report hit rate
+separately for node reads, leaf lookups, mutations, proof generation, and sequential scans;
+one aggregate hit rate can hide a regression in the latency-critical path.
+
+### 3. Bounded dirty overlay and multi-block flush
 
 This is the first implementation target because it follows utreexod's bounded cached-write
 model and can preserve the existing on-disk format.
@@ -98,7 +153,7 @@ The first performance objective is to reduce write-batch count and compaction am
 by at least an order of magnitude without exceeding the configured cache budget. Exact roots,
 proofs, recovery, and reorg behavior remain mandatory even if a speed target is missed.
 
-### 3. Bounded processing pipeline
+### 4. Bounded processing pipeline
 
 After multi-block durability is correct, introduce the producer pipeline demonstrated by
 utreexod:
@@ -115,7 +170,7 @@ and storage to overlap without unbounded RAM growth. Reorg, commit, shutdown, an
 transitions are explicit drain barriers. The combined overlay and pipeline target is at least
 twice the baseline throughput on the same fixed trace.
 
-### 4. Storage format v2
+### 5. Storage format v2
 
 Only pursue a format change if the benchmark still identifies topology storage as the
 dominant cost after batching and pipelining.
@@ -128,12 +183,85 @@ dominant cost after batching and pipelining.
 - Provide an explicit format version and either a tested migration or a required bounded
   Utreexo reindex.
 
-### 5. Experimental bootstrap construction
+### 6. Experimental bootstrap construction
 
 A later research track may record additions and deletions sequentially and construct the
 proof-producing Forest in bulk near an AssumeUtreexo checkpoint. This may use utreexod's TTL
 or swiftsync techniques. It is not an exact copy of an existing producer path and must not
 replace the lower-risk batching work without independent benchmarks and recovery design.
+
+## Fast optimization loop
+
+Every optimization should pass the same sequence. The early stages are deliberately small so
+most mistakes are found without rebuilding a mainnet Forest.
+
+### Gate A: seconds-long deterministic tests
+
+Run after each edit and target completion in under one minute:
+
+1. Replay small fixed traces through the existing in-memory Forest, the current disk store,
+   and the candidate store.
+2. Compare `NumLeaves`, ordered roots, generated proof bytes, verified deletions, and a
+   test-only digest over sorted nodes, leaf mappings, metadata, and tombstones after every
+   transition.
+3. Exercise cache capacities of zero, one entry, exact boundary sizes, and forced eviction on
+   every access.
+4. Cover duplicate additions, delete-and-readd, same-block spends, empty and power-of-two
+   transitions, dirty reads, tombstone shadowing, and flush immediately before and after every
+   operation.
+5. Use deterministic randomized state-machine tests with the seed printed on failure so a
+   failure becomes a permanent regression fixture.
+
+Correctness is binary at this gate: no root-only comparison is sufficient. Matching roots
+could conceal a broken leaf-position index that later prevents proof generation.
+
+### Gate B: pre-commit functional suite
+
+Run medium traces and the existing Utreexo unit/functional tests, targeting minutes rather
+than hours. Add a shadow mode in the replay harness that applies each block delta to the
+unchanged store and candidate backend, then compares their observable state. Generate proofs
+for all leaves in small scenarios and deterministic samples in medium scenarios, and verify
+each proof against both backends' parent Stump.
+
+For write-back changes, inject a stop at every durability boundary: before WAL creation,
+after WAL data, during node and leaf-map persistence, before and after metadata publication,
+and during WAL cleanup. Reopen the candidate and require it either to recover to the last
+durable tip or replay the bounded gap. Also test reorg depths below, exactly at, and above the
+dirty-window boundary, plus shutdown and checkpoint transition with queued work.
+
+### Gate C: fixed realistic I/O benchmark
+
+Run the candidate and baseline from separate reflinked copies of the same mainnet starting
+snapshot. Use the same block-delta range, explicit cache size, process state, and storage
+device. Run short repetitions to estimate variance before a longer trial. Reject results when
+background load makes the comparison noisy instead of selecting the favorable run.
+
+The initial acceptance targets are:
+
+- identical final and sampled intermediate state and proofs;
+- peak managed memory at or below the configured budget, with separately reported allocator
+  and process overhead;
+- at least 10x fewer Forest commit batches and substantially lower compaction bytes for the
+  dirty-overlay change;
+- no regression in restart, reorg, checkpoint-finalization, or proof-serving latency; and
+- at least 2x end-to-end throughput for the combined overlay and bounded pipeline on the same
+  fixed trace.
+
+Performance targets are ranking gates, not correctness exceptions. A candidate that misses a
+speed target may be redesigned; a candidate that diverges once is rejected.
+
+### Gate D: mainnet shadow and soak
+
+Only after Gates A through C pass, run the candidate against copies of real mainnet data. Do
+not alter the confirmed baseline Forest. Compare roots at every block, sample proofs, force
+clean and unclean restarts, and exercise a controlled reorg before allowing the candidate to
+serve proofs. Preserve the exact binary, configuration, benchmark JSON, and starting/ending
+state digests for every candidate that reaches this gate.
+
+To keep iteration fast, make the storage backend and cache policy selectable only in test or
+experimental builds and use a distinct database directory and format marker. The default
+backend remains unchanged until a candidate passes all four gates and the mainnet confirmation
+gate.
 
 ## AssumeUtreexo state export
 
