@@ -140,10 +140,21 @@ and node counts, root node IDs, root hashes, and next node ID. Operations walk t
 records directly. Startup reads and validates only metadata, the Stump, and at most 64 root
 records; it does not reconstruct the complete topology in memory.
 
-`-utreexocache=<MiB>` bounds memory used by the Forest database and its node cache (512 MiB by
-default). Half is assigned to LevelDB and half to a least-recently-used node cache. Cache eviction
-does not affect correctness or persistence; it trades additional random reads for lower RAM use.
-`getutreexoinfo` reports persisted node and leaf counts plus current and maximum cached-node counts.
+`-utreexocache=<MiB>` is the total Utreexo index memory budget (512 MiB by default). Half is
+assigned to the BaseIndex database. Of the Forest half, one half is assigned to LevelDB and the
+other half is divided between clean node records and the two experimental caches below. Cache
+eviction does not affect correctness or persistence; it trades additional random reads for lower
+RAM use.
+
+`-utreexowriteback=<MiB>` reserves part of that final quarter for a format-preserving dirty
+write-back overlay. It coalesces node records, leaf mappings, tombstones, and per-block undo across
+blocks. `-utreexoleafcache=<MiB>` reserves another part for positive and negative leaf-position
+lookups. Both options are experimental, accepted in `bitcoin.conf`, and disabled by default. Their
+sum may not exceed one quarter of `-utreexocache`. The overlay begins flushing at 75% of its
+allocation so batch serialization has headroom; a single exceptionally large block can temporarily
+exceed the soft threshold because one block and its undo are never split across atomic commits.
+`getutreexoinfo` reports the allocation, current and peak overlay size, clean cache capacities,
+per-tier hits and evictions, and each flush reason.
 
 For a brand-new mainnet or default-signet bridge, the Forest automatically starts in record mode.
 It applies the exact same leaf additions, deletions, topology contractions, leaf-position updates,
@@ -168,12 +179,14 @@ The last fully hashed Stump remains the crash-recovery boundary until the next `
 subsequent intermediate Stumps and proofs are deliberately unavailable. A persisted record-mode
 Forest must be resumed with `-utreexo=bridge` or explicitly rebuilt.
 
-Each block update records the prior values of every changed node and leaf key. The changed keys,
-per-block undo, and new Forest metadata are written in one LevelDB WAL batch, using atomic batch
-semantics. Reorgs restore the exact prior records instead of replaying from genesis. Undo and
-block-delta recovery data are limited to 576 blocks behind the durable marker. Every update newer
-than that marker is retained even when this temporarily exceeds 576 records, because it may be
-needed after an unclean shutdown.
+Each block update records the prior values of every changed node and leaf key. With write-back
+disabled, the changed keys, per-block undo, and new Forest metadata are written in one LevelDB WAL
+batch per block. With write-back enabled, those logical updates remain visible through the bounded
+overlay and repeated changes are coalesced until memory pressure or a BaseIndex durability barrier
+publishes one atomic Forest batch. Reorgs restore the exact prior records from either in-memory or
+persisted undo instead of replaying from genesis. Undo and block-delta recovery data are limited to
+576 blocks behind the durable marker. Every update newer than that marker is retained even when
+this temporarily exceeds 576 records, because it may be needed after an unclean shutdown.
 
 The Forest database and `BaseIndex` database intentionally use separate atomic batches. Their
 block hashes form a shared commit identity. On normal startup they match and no replay is needed.
@@ -196,6 +209,17 @@ the node with, for example:
 bitcoind -utreexo=bridge -utreexocache=1024
 ```
 
+After the unchanged baseline passes the mainnet confirmation gate, a candidate configuration for
+the same 1024 MiB total budget is:
+
+```sh
+bitcoind -utreexo=bridge -utreexocache=1024 \
+  -utreexowriteback=128 -utreexoleafcache=64
+```
+
+This leaves 64 MiB of the Forest's clean-cache quarter for nodes. It is a benchmark starting point,
+not a universal recommendation; compare fixed replay ranges and proof latency before changing it.
+
 The index follows the validated chainstate, including the background validated chain when an
 AssumeUTXO snapshot is active. Existing Core block and undo files are read locally; Bitcoin blocks
 are not downloaded a second time. Until the mainnet compatibility checkpoint is reached and its
@@ -215,6 +239,10 @@ contains per-process index throughput, ETA, and phase latency. The `forest.cache
 `forest.latency_ms` objects contain cumulative counters since this Forest store was opened.
 Record-mode block latency and the completed full-hash pass count, node count, and latency are
 reported separately in `forest.latency_ms`.
+`forest.overlay` separates the logical, LevelDB-flushed, and synchronous durable heights, records
+the maximum logical/durable gap and budget, and counts memory-pressure, durability, and record-mode
+flushes. `forest.io` separates logical write requests from physical database operations and reports
+cross-block coalescing and outputs created and spent before their leaf mapping reached disk.
 `forest.database` reports current disk and estimated LevelDB memory use plus cumulative compaction
 statistics. `proof_service` reports block- and transaction-proof P2P request, response, byte,
 rate-limit, and latency counters. Proof p50 and p95 values are bounded-histogram estimates;

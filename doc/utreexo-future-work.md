@@ -97,6 +97,38 @@ is compatible. The default cutover gate remains the complete confirmation gate b
 to tip, serving proofs, restarting, and an independent Floresta validation exercise paths that
 the checkpoint alone does not.
 
+### First candidate implementation status
+
+The format-preserving first candidate is now implemented behind disabled-by-default
+`-utreexowriteback` and `-utreexoleafcache` options. It includes:
+
+- one coherent logical overlay for nodes, leaf mappings, tombstones, metadata, recording state,
+  and per-block undo;
+- cross-block write coalescing and in-window reorgs, with synchronous BaseIndex commit barriers;
+- a bounded positive/negative leaf-position cache and scan-resistant `HashAll` reads that bypass
+  the normal node cache;
+- logical, flushed, and durable tip telemetry, peak/budget bytes, flush reasons, coalesced writes,
+  outputs created and spent before persistence, and startup rewind/replay counters;
+- deterministic randomized replay tests against the in-memory Forest, dirty and persisted proof
+  checks, flush/restart/reorg/crash-recovery coverage, and buffered pinned-Floresta vectors; and
+- `utreexo_replay_bench`, which emits one JSON record containing the trace checksum, configuration,
+  source and storage versions, throughput, state digest and roots, memory, cache, overlay, database,
+  write, and compaction measurements.
+
+Example local comparison (use identical arguments other than cache policy):
+
+```sh
+build-utreexo/bin/utreexo_replay_bench \
+  -blocks=5000 -seed=1 -cache=1024 -verify=1
+build-utreexo/bin/utreexo_replay_bench \
+  -blocks=5000 -seed=1 -cache=1024 -writeback=128 -leafcache=64 -verify=1
+```
+
+The two records must have identical `trace_checksum`, `state_digest`, `num_leaves`, and ordered
+`roots`. This provides the implementation needed to run Gates A and B; it does not authorize
+mainnet cutover. Disk-full/fault injection, fixed mainnet snapshot Gates C and D, a protected 2Q
+node tier, and the bounded processing pipeline remain pending in the order described below.
+
 ### Cutover and rollback runbook
 
 Before cutover:
