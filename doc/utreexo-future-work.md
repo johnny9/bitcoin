@@ -41,6 +41,15 @@ physical device writes. They nevertheless show severe LSM write amplification: a
 telemetry can temporarily move in either direction while LevelDB compactions install and
 remove table files.
 
+A later 2026-08-24 sample at height 852,612 showed the same trend worsening as the live set
+grew: approximately 45 GiB on disk, 498,452 Forest write batches, 21.8 TiB of cumulative
+LevelDB compaction writes, an approximately 87% recent node-cache hit rate, and 0.14 to 0.52
+blocks/s over the sampled intervals. A representative block spent about 4.64 seconds in
+Forest mutation but only about 20 milliseconds submitting its database batch. The excessive
+writes matter for endurance, compaction, and background I/O, while uncached topology and leaf
+lookups remain the immediate foreground latency bottleneck. The first candidate must therefore
+address write coalescing and read locality together.
+
 ## Confirmation gate
 
 Keep the current binary and Forest unchanged until all of the following succeed:
@@ -60,6 +69,59 @@ Keep the current binary and Forest unchanged until all of the following succeed:
 The optimization benchmark must use fixed block ranges or captured block deltas. Comparing
 raw blocks per second from different historical eras is misleading because block transaction
 density changes substantially.
+
+## Build now, deploy after confirmation
+
+Development and low-impact validation may proceed while the current mainnet process continues
+unchanged. The candidate must be built in the workspace and must not replace
+`/usr/local/bin/bitcoind`, alter the active configuration, or open the active Forest. Avoid
+mainnet-sized replay and cold-cache I/O benchmarks on the same device while the baseline is
+syncing; deterministic unit tests and small temporary stores are acceptable.
+
+Implement the first candidate in this order:
+
+1. Add the deterministic replay harness, stable state digest, and machine-readable benchmark
+   output before changing persistence behavior.
+2. Add a format-preserving bounded dirty overlay, disabled by default in production builds or
+   gated by an explicitly experimental option.
+3. Add a bounded leaf-position cache and the tiered/scan-resistant node-cache instrumentation.
+4. Add logical-versus-durable-tip telemetry, overlay high-water marks, flush reasons,
+   coalesced-write counts, recovery-replay counts, and per-tier cache statistics.
+5. Pass fast optimization Gates A and B while the baseline runs. Prepare, but do not run, the
+   mainnet snapshot benchmark.
+6. Complete the mainnet confirmation gate with the original binary, preserve its artifacts,
+   and only then run Gates C and D and consider installing the candidate.
+
+Matching the checkpoint after `HashAll` is the minimum evidence that record-mode construction
+is compatible. The default cutover gate remains the complete confirmation gate because syncing
+to tip, serving proofs, restarting, and an independent Floresta validation exercise paths that
+the checkpoint alone does not.
+
+### Cutover and rollback runbook
+
+Before cutover:
+
+1. Capture `getutreexoinfo`, `getindexinfo`, `getblockchaininfo`, `getnetworkinfo`, checkpoint
+   logs, recent performance logs, database sizes, the installed binary digest/version, source
+   revision, and a redacted copy of the effective configuration.
+2. Select and test the snapshot mechanism in advance. Use a clean shutdown or an atomic
+   filesystem/LVM snapshot; an ordinary copy of a live LevelDB is not a backup.
+3. After a clean shutdown, preserve the complete Utreexo index directory, including the
+   BaseIndex database, Forest database, recent-proof records, and archive cursor/files when
+   applicable. Record checksums and perform a restore drill against a separate datadir.
+4. Benchmark the old and candidate binaries against separate copies of the same snapshot and
+   fixed following block range. Never give two processes write access to one Forest.
+5. Require the candidate to open the existing format without migration, resume at the same
+   durable height, reproduce the baseline state/proofs, and cleanly flush within the service's
+   shutdown timeout.
+6. Keep the old binary and snapshot until the candidate has completed restart, reorg, proof
+   service, and Floresta soak tests. A rollback must require only a clean candidate flush and
+   binary replacement, not a Utreexo reindex.
+
+If SSD health or another operational emergency motivates an earlier cutover, preserve a
+pre-change snapshot and require the checkpoint match plus Gates A through C first. Treat this
+as an explicit exception: it produces a mixed-implementation mainnet run and does not satisfy
+the unchanged-baseline confirmation gate.
 
 ## Performance plan
 
@@ -100,6 +162,12 @@ wall and CPU time, peak RSS, node and leaf reads/writes, cache hits/evictions, d
 high-water mark, flush counts and latency percentiles, LevelDB compaction bytes and stalls,
 final state digest, `NumLeaves`, and ordered roots. Keep the raw results so later changes can
 be compared against the original baseline rather than a recollection of it.
+
+Also record the logical and durable heights, maximum gap between them, each flush trigger,
+write operations eliminated by coalescing, outputs created and spent without reaching disk,
+recovery blocks replayed, and cache results separated by node, leaf map, proof, and scan
+traffic. Report managed cache/overlay bytes separately from allocator overhead, process RSS,
+filesystem page cache, and swap so memory-budget claims remain meaningful.
 
 ### 2. Tiered hot/cold Forest
 
@@ -149,6 +217,19 @@ model and can preserve the existing on-disk format.
 - Publish the BaseIndex locator only after the corresponding Forest batch is durable.
 - After a crash, replay the bounded gap from Core block and undo data.
 
+The first overlay must retain the current Forest key encoding and format version. Existing
+databases must open without migration, and a fully flushed database must remain readable by
+the previous binary. The overlay may use a checksummed sidecar WAL, but the old binary must be
+able to ignore an incomplete sidecar and resume from matching durable Forest and BaseIndex
+markers. The total of LevelDB cache, clean node cache, leaf cache, dirty records, tombstones,
+in-memory undo, and allocator allowance must remain within the configured Forest budget.
+
+Recent bridge proofs and archive proof-file cursors participate in the same durability
+boundary. Proof serving must read one coherent logical state while indexing, flushing, or
+rewinding occurs; it must never combine a logical-tip Forest with a proof or parent Stump from
+the durable tip. A request racing a tip change may retry or return unavailable, but may not
+return a mixed proof.
+
 The first performance objective is to reduce write-batch count and compaction amplification
 by at least an order of magnitude without exceeding the configured cache budget. Exact roots,
 proofs, recovery, and reorg behavior remain mandatory even if a speed target is missed.
@@ -170,7 +251,7 @@ and storage to overlap without unbounded RAM growth. Reorg, commit, shutdown, an
 transitions are explicit drain barriers. The combined overlay and pipeline target is at least
 twice the baseline throughput on the same fixed trace.
 
-### 5. Storage format v2
+### 5. Flat-file storage successor
 
 Only pursue a format change if the benchmark still identifies topology storage as the
 dominant cost after batching and pipelining.
@@ -189,6 +270,51 @@ A later research track may record additions and deletions sequentially and const
 proof-producing Forest in bulk near an AssumeUtreexo checkpoint. This may use utreexod's TTL
 or swiftsync techniques. It is not an exact copy of an existing producer path and must not
 replace the lower-risk batching work without independent benchmarks and recovery design.
+
+## Findings from the roadmap audit
+
+The previous plans remain compatible, but the following work must not be lost between the
+bridge validation, performance, and fast-sync tracks.
+
+### Operational failure coverage
+
+In addition to process-kill injection, test disk-full, short/failed writes, read errors,
+corrupt or truncated sidecar WAL records, memory-pressure flushes, and shutdown during a
+flush. Every failure must leave the published BaseIndex locator at a recoverable durable state,
+fail proof service closed, and emit a specific diagnostic. Bound the maximum dirty gap by both
+memory and the availability of Core block/undo data required to replay it.
+
+Exercise reorgs below, exactly at, and beyond the dirty window. Test concurrent RPC and P2P
+proof requests during append, flush, checkpoint finalization, and rewind. Add an invariant that
+the configured memory limit is respected under adversarial churn and not merely under the
+expected mainnet spend-age distribution.
+
+### Floresta deployment boundary
+
+An unmodified pinned Floresta validates confirmed transaction inputs when it receives a block
+and Core's `uproof`; it does not decode proof-carrying transactions or admit them to its mempool.
+Also, a fresh unmodified mainnet Floresta cannot sync solely from a current bridge once its
+hardcoded checkpoint is outside the bridge's 288-proof window. The mainnet confirmation test
+must therefore use an already synchronized Floresta state or obtain its history from an archive
+peer, then isolate Core as the source for newly mined blocks and proofs.
+
+The AssumeUtreexo export/import work below solves recent-state bootstrap only after a small
+Floresta importer is added. Proof-aware Floresta mempool admission is a separate consumer change;
+Core's utreexod-compatible transaction proof producer and decoder oracle do not make the pinned
+Floresta daemon support that path.
+
+### Deferred compact-state Core track
+
+Compact-state Core remains separate from the bridge and storage optimization. It should begin
+only after the bridge serves independently verified proofs. The prototype should authenticate
+confirmed inputs against a Stump, populate a proof-backed `CCoinsView`, and call Core's ordinary
+block validation rather than duplicate consensus checks.
+
+The plan still has three unresolved prerequisites: exact BIP30 non-membership handling,
+Stump-based reorg/disconnect semantics, and an explicit AssumeUtreexo/background-validation
+trust model. Proof-aware mempool admission and mining come afterward, with proofs stored as
+wtxid-keyed sidecars. None of this work belongs in the format-preserving Forest optimization
+candidate.
 
 ## Fast optimization loop
 
@@ -340,8 +466,12 @@ proof-consuming validation.
 - identical mainnet checkpoint `NumLeaves` and ordered roots;
 - differential Forest and Stump transitions against pinned Floresta and utreexod;
 - restart and crash injection at every new durability boundary;
+- disk-full, failed-write, corrupt-WAL, and interrupted-flush recovery;
 - reorgs while changes are dirty or pipeline work is queued;
+- coherent RPC and P2P proof behavior during concurrent append, flush, and rewind;
 - strict enforcement of configured memory and queue bounds;
+- matching logical Forest, durable Forest, BaseIndex, and proof-store commit identities;
+- backward opening and rollback of a fully flushed format-preserving candidate store;
 - unchanged RPC and P2P proof encoding;
 - retained-proof and archive behavior across restart and reorg; and
 - end-to-end proof-backed validation with pinned Floresta.
