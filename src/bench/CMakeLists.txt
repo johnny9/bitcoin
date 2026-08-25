@@ -91,3 +91,12 @@ if(ENABLE_WALLET)
 endif()
 
 install_binary_component(bench_bitcoin INTERNAL)
+
+add_executable(utreexo_replay_bench EXCLUDE_FROM_ALL
+  utreexo_replay.cpp
+)
+target_link_libraries(utreexo_replay_bench
+  core_interface
+  bitcoin_node
+  univalue
+)
