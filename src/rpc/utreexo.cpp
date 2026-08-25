@@ -108,6 +108,11 @@ UniValue StateToJSON(const UtreexoState& state)
     UniValue result(UniValue::VOBJ);
     result.pushKV("num_leaves", state.num_leaves);
     result.pushKV("roots", HashesToJSON(state.roots));
+    const auto digest{kernel::utreexo::Stump{
+        .num_leaves = state.num_leaves,
+        .roots = state.roots,
+    }.StateDigest()};
+    if (digest) result.pushKV("digest", HexStr(*digest));
     return result;
 }
 
@@ -180,6 +185,7 @@ RPCResult StateResult(std::string key, std::string description, bool optional = 
         {RPCResult::Type::ARR, "roots", "Roots from highest populated row to lowest", {
             {RPCResult::Type::STR_HEX, "", "Accumulator hash in serialization order"},
         }},
+        {RPCResult::Type::STR_HEX, "digest", "Tagged digest of the canonical serialized state"},
     }};
 }
 
@@ -240,6 +246,8 @@ RPCMethod getutreexoinfo()
                 {RPCResult::Type::NUM, "live_leaves", "Current live leaf lookup records"},
                 {RPCResult::Type::NUM, "cached_nodes", "Forest nodes currently held in memory"},
                 {RPCResult::Type::NUM, "cache_capacity", "Maximum in-memory Forest node count"},
+                {RPCResult::Type::NUM, "cached_leaves", "Leaf-position lookups currently held in memory"},
+                {RPCResult::Type::NUM, "leaf_cache_capacity", "Maximum in-memory leaf-position lookup count"},
                 {RPCResult::Type::NUM, "retained_undo", "Retained per-block Forest undo records"},
                 {RPCResult::Type::NUM, "archive_bytes", "Allocated proof archive bytes"},
                 {RPCResult::Type::NUM, "archived_proofs", "Sequential active-chain proofs archived"},
@@ -248,15 +256,45 @@ RPCMethod getutreexoinfo()
                     {RPCResult::Type::NUM, "misses", "Node lookups requiring a database lookup"},
                     {RPCResult::Type::NUM, "evictions", "Nodes evicted from the bounded LRU cache"},
                     {RPCResult::Type::NUM, "hit_rate", "Fraction of cache lookups served from memory"},
+                    {RPCResult::Type::NUM, "leaf_hits", "Leaf-position lookups served from the leaf cache"},
+                    {RPCResult::Type::NUM, "leaf_misses", "Leaf-position lookups missing the leaf cache"},
+                    {RPCResult::Type::NUM, "leaf_evictions", "Leaf-position entries evicted from the bounded cache"},
+                    {RPCResult::Type::NUM, "leaf_hit_rate", "Fraction of leaf-cache lookups served from memory"},
+                    {RPCResult::Type::NUM, "overlay_node_hits", "Node lookups served from dirty write-back state"},
+                    {RPCResult::Type::NUM, "overlay_leaf_hits", "Leaf lookups served from dirty write-back state"},
                 }},
                 {RPCResult::Type::OBJ, "io", "Cumulative logical Forest database I/O", {
                     {RPCResult::Type::NUM, "node_reads", "Node records read from the database"},
                     {RPCResult::Type::NUM, "leaf_reads", "Leaf-position database lookups"},
                     {RPCResult::Type::NUM, "node_writes", "Node records written or erased"},
                     {RPCResult::Type::NUM, "leaf_writes", "Leaf-position records written or erased"},
+                    {RPCResult::Type::NUM, "node_write_requests", "Logical per-block node updates before coalescing"},
+                    {RPCResult::Type::NUM, "leaf_write_requests", "Logical per-block leaf updates before coalescing"},
+                    {RPCResult::Type::NUM, "node_writes_coalesced", "Node writes eliminated across blocks"},
+                    {RPCResult::Type::NUM, "leaf_writes_coalesced", "Leaf writes eliminated across blocks"},
+                    {RPCResult::Type::NUM, "leaf_create_spend_elisions", "Leaf mappings created and spent without reaching disk"},
                     {RPCResult::Type::NUM, "write_batches", "Atomic Forest database batches"},
                     {RPCResult::Type::NUM, "sync_batches", "Forest durability-barrier batches"},
                     {RPCResult::Type::NUM, "write_stalls", "Forest batches taking at least 100 milliseconds"},
+                }},
+                {RPCResult::Type::OBJ, "overlay", "Bounded write-back state and durability progress", {
+                    {RPCResult::Type::NUM, "bytes", "Conservatively estimated current overlay bytes"},
+                    {RPCResult::Type::NUM, "peak_bytes", "Maximum estimated overlay bytes"},
+                    {RPCResult::Type::NUM, "budget_bytes", "Configured overlay allocation including flush serialization headroom"},
+                    {RPCResult::Type::NUM, "nodes", "Coalesced pending node records"},
+                    {RPCResult::Type::NUM, "leaves", "Coalesced pending leaf mappings"},
+                    {RPCResult::Type::NUM, "undos", "Pending per-block undo records"},
+                    {RPCResult::Type::NUM, "erased_undos", "Pending durable undo removals"},
+                    {RPCResult::Type::NUM, "flushes", "Flushes containing overlay state"},
+                    {RPCResult::Type::NUM, "budget_flushes", "Flushes triggered by the write-back budget"},
+                    {RPCResult::Type::NUM, "durability_flushes", "Overlay flushes triggered by a durability barrier"},
+                    {RPCResult::Type::NUM, "record_flushes", "Overlay flushes triggered by record-mode transitions"},
+                    {RPCResult::Type::NUM, "durability_barriers", "Synchronous durability barriers, including empty barriers"},
+                    {RPCResult::Type::NUM, "blocks_flushed", "Per-block undo records included in overlay flushes"},
+                    {RPCResult::Type::NUM, "logical_height", "Current in-memory Forest height"},
+                    {RPCResult::Type::NUM, "flushed_height", "Latest height submitted to LevelDB"},
+                    {RPCResult::Type::NUM, "durable_height", "Latest height covered by a synchronous Forest barrier"},
+                    {RPCResult::Type::NUM, "max_durable_gap", "Maximum observed logical-minus-durable height gap"},
                 }},
                 {RPCResult::Type::OBJ, "latency_ms", "Cumulative Forest operation latency", {
                     {RPCResult::Type::NUM, "apply_calls", "Successful complete block Forest updates"},
@@ -278,6 +316,8 @@ RPCMethod getutreexoinfo()
                     {RPCResult::Type::NUM, "hash_all_average", "Average completed full interior-hash pass"},
                     {RPCResult::Type::NUM, "hash_all_max", "Maximum completed full interior-hash pass"},
                     {RPCResult::Type::NUM, "db_write_average", "Average atomic Forest database batch"},
+                    {RPCResult::Type::NUM, "db_write_p50", "Approximate median atomic Forest database batch"},
+                    {RPCResult::Type::NUM, "db_write_p95", "Approximate 95th percentile atomic Forest database batch"},
                     {RPCResult::Type::NUM, "db_write_max", "Maximum atomic Forest database batch"},
                 }},
                 {RPCResult::Type::OBJ, "database", "Forest LevelDB resource and compaction status", {
@@ -307,6 +347,8 @@ RPCMethod getutreexoinfo()
                 {RPCResult::Type::NUM, "delta_max_ms", "Maximum block-delta derivation time"},
                 {RPCResult::Type::NUM, "index_write_average_ms", "Average per-block index database write time"},
                 {RPCResult::Type::NUM, "index_write_max_ms", "Maximum per-block index database write time"},
+                {RPCResult::Type::NUM, "startup_rewound_blocks", "Forest blocks rewound during startup reconciliation"},
+                {RPCResult::Type::NUM, "startup_replayed_blocks", "Forest blocks replayed during startup reconciliation"},
             }},
             {RPCResult::Type::BOOL, "checkpoint_required", "Whether this network has a pinned compatibility checkpoint"},
             {RPCResult::Type::BOOL, "checkpoint_verified", "Whether the indexed state passed the compatibility checkpoint"},
@@ -355,6 +397,8 @@ RPCMethod getutreexoinfo()
             forest.pushKV("live_leaves", storage.live_leaves);
             forest.pushKV("cached_nodes", storage.cached_nodes);
             forest.pushKV("cache_capacity", storage.cache_capacity);
+            forest.pushKV("cached_leaves", storage.cached_leaves);
+            forest.pushKV("leaf_cache_capacity", storage.leaf_cache_capacity);
             forest.pushKV("retained_undo", storage.retained_undo);
             forest.pushKV("archive_bytes", storage.archive_bytes);
             forest.pushKV("archived_proofs", storage.archived_proofs);
@@ -366,6 +410,14 @@ RPCMethod getutreexoinfo()
             const uint64_t cache_lookups{stats.cache_hits + stats.cache_misses};
             cache.pushKV("hit_rate", cache_lookups == 0 ? 0 :
                 static_cast<double>(stats.cache_hits) / cache_lookups);
+            cache.pushKV("leaf_hits", stats.leaf_cache_hits);
+            cache.pushKV("leaf_misses", stats.leaf_cache_misses);
+            cache.pushKV("leaf_evictions", stats.leaf_cache_evictions);
+            const uint64_t leaf_cache_lookups{stats.leaf_cache_hits + stats.leaf_cache_misses};
+            cache.pushKV("leaf_hit_rate", leaf_cache_lookups == 0 ? 0 :
+                static_cast<double>(stats.leaf_cache_hits) / leaf_cache_lookups);
+            cache.pushKV("overlay_node_hits", stats.overlay_node_hits);
+            cache.pushKV("overlay_leaf_hits", stats.overlay_leaf_hits);
             forest.pushKV("cache", std::move(cache));
 
             UniValue io(UniValue::VOBJ);
@@ -373,10 +425,35 @@ RPCMethod getutreexoinfo()
             io.pushKV("leaf_reads", stats.leaf_db_reads);
             io.pushKV("node_writes", stats.node_writes);
             io.pushKV("leaf_writes", stats.leaf_writes);
+            io.pushKV("node_write_requests", stats.node_write_requests);
+            io.pushKV("leaf_write_requests", stats.leaf_write_requests);
+            io.pushKV("node_writes_coalesced", stats.node_writes_coalesced);
+            io.pushKV("leaf_writes_coalesced", stats.leaf_writes_coalesced);
+            io.pushKV("leaf_create_spend_elisions", stats.leaf_create_spend_elisions);
             io.pushKV("write_batches", stats.write_batches);
             io.pushKV("sync_batches", stats.sync_batches);
             io.pushKV("write_stalls", stats.write_stalls);
             forest.pushKV("io", std::move(io));
+
+            UniValue overlay(UniValue::VOBJ);
+            overlay.pushKV("bytes", stats.overlay_bytes);
+            overlay.pushKV("peak_bytes", stats.overlay_peak_bytes);
+            overlay.pushKV("budget_bytes", stats.overlay_budget_bytes);
+            overlay.pushKV("nodes", stats.overlay_nodes);
+            overlay.pushKV("leaves", stats.overlay_leaves);
+            overlay.pushKV("undos", stats.overlay_undos);
+            overlay.pushKV("erased_undos", stats.overlay_erased_undos);
+            overlay.pushKV("flushes", stats.overlay_flushes);
+            overlay.pushKV("budget_flushes", stats.overlay_budget_flushes);
+            overlay.pushKV("durability_flushes", stats.overlay_durability_flushes);
+            overlay.pushKV("record_flushes", stats.overlay_record_flushes);
+            overlay.pushKV("durability_barriers", stats.durability_barriers);
+            overlay.pushKV("blocks_flushed", stats.overlay_blocks_flushed);
+            overlay.pushKV("logical_height", stats.logical_height);
+            overlay.pushKV("flushed_height", stats.flushed_height);
+            overlay.pushKV("durable_height", stats.durable_height);
+            overlay.pushKV("max_durable_gap", stats.max_durable_gap);
+            forest.pushKV("overlay", std::move(overlay));
 
             UniValue latency(UniValue::VOBJ);
             latency.pushKV("apply_calls", stats.apply_calls);
@@ -400,6 +477,8 @@ RPCMethod getutreexoinfo()
             latency.pushKV("hash_all_max", static_cast<double>(stats.hash_all_max_us) / 1'000);
             latency.pushKV("db_write_average", AverageMillis(
                 stats.db_write_total_us, stats.write_batches));
+            latency.pushKV("db_write_p50", static_cast<double>(stats.db_write_p50_us) / 1'000);
+            latency.pushKV("db_write_p95", static_cast<double>(stats.db_write_p95_us) / 1'000);
             latency.pushKV("db_write_max", static_cast<double>(stats.db_write_max_us) / 1'000);
             forest.pushKV("latency_ms", std::move(latency));
 
@@ -431,6 +510,8 @@ RPCMethod getutreexoinfo()
             performance_json.pushKV("delta_max_ms", static_cast<double>(performance.max_delta_us) / 1'000);
             performance_json.pushKV("index_write_average_ms", performance.average_index_write_ms);
             performance_json.pushKV("index_write_max_ms", static_cast<double>(performance.max_index_write_us) / 1'000);
+            performance_json.pushKV("startup_rewound_blocks", performance.startup_rewound_blocks);
+            performance_json.pushKV("startup_replayed_blocks", performance.startup_replayed_blocks);
             result.pushKV("performance", std::move(performance_json));
             result.pushKV("checkpoint_required", checkpoint.has_value());
             result.pushKV("checkpoint_verified", checkpoint_verified);

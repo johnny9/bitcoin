@@ -183,6 +183,10 @@ def main() -> None:
             ]
         )
         environment = os.environ.copy()
+        # Keep Core's BasicTestingSetup stores beside the explicitly selected
+        # cross-client work directory instead of an unrelated, possibly
+        # space-constrained system tmpfs.
+        environment["TMPDIR"] = str(temp_dir)
         if args.utreexod_checker:
             utreexod_checker = args.utreexod_checker.resolve()
             if not utreexod_checker.is_file():

@@ -240,6 +240,62 @@ BOOST_FIXTURE_TEST_CASE(floresta_differential_reopen, BasicTestingSetup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(floresta_differential_write_back, BasicTestingSetup)
+{
+    const char* fixture_path{std::getenv("UTREEXO_DIFFERENTIAL_VECTORS")};
+    if (fixture_path == nullptr) {
+        BOOST_TEST_MESSAGE("UTREEXO_DIFFERENTIAL_VECTORS is unset; skipping buffered Floresta vectors");
+        BOOST_CHECK(true);
+        return;
+    }
+
+    std::ifstream stream{fixture_path};
+    BOOST_REQUIRE_MESSAGE(stream.is_open(), fixture_path);
+    const std::string json{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+    const UniValue tests{read_json(json)};
+    BOOST_REQUIRE(!tests.empty());
+
+    const fs::path path{m_path_root / "floresta_write_back_store"};
+    constexpr size_t CACHE_BYTES{4_MiB};
+    constexpr size_t WRITE_BACK_BYTES{512 * 1024};
+    constexpr size_t LEAF_CACHE_BYTES{256 * 1024};
+    kernel::utreexo::Stump expected;
+    {
+        node::utreexo::ForestStore store{
+            path, CACHE_BYTES, /*memory=*/false, /*wipe=*/true,
+            node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+            WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+        BOOST_REQUIRE(store.Load().has_value());
+        int height{0};
+        for (const UniValue& test : tests.getValues()) {
+            const std::vector<kernel::utreexo::Hash> deletions{ParseHashes(test["deletions"])};
+            const auto applied{store.Apply(
+                BlockHash(static_cast<uint64_t>(height + 1)), height, deletions,
+                ParseHashes(test["additions"]))};
+            if (!applied) BOOST_FAIL(applied.error());
+            BOOST_CHECK(applied->targets == ParseTargets(test["targets"]));
+            BOOST_CHECK(applied->hashes == ParseHashes(test["proof_hashes"]));
+            BOOST_CHECK_EQUAL(store.GetStump().num_leaves,
+                              test["expected_num_leaves"].getInt<uint64_t>());
+            BOOST_CHECK(store.GetStump().roots == ParseHashes(test["expected_roots"]));
+            ++height;
+        }
+        expected = store.GetStump();
+        BOOST_CHECK_GT(store.GetStats().overlay_node_hits, 0U);
+        BOOST_REQUIRE(store.Flush().has_value());
+        BOOST_CHECK_GT(store.GetStats().node_writes_coalesced, 0U);
+    }
+
+    node::utreexo::ForestStore reopened{
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/false,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+    const auto loaded{reopened.Load()};
+    if (!loaded) BOOST_FAIL(loaded.error());
+    BOOST_CHECK(reopened.GetStump() == expected);
+    BOOST_CHECK_EQUAL(reopened.GetHeight(), static_cast<int>(tests.size()) - 1);
+}
+
 BOOST_FIXTURE_TEST_CASE(bounded_undo_tracks_committed_marker, BasicTestingSetup)
 {
     const fs::path path{m_path_root / "bounded_undo_store"};
@@ -375,8 +431,205 @@ BOOST_FIXTURE_TEST_CASE(bounded_cache_randomized_differential, BasicTestingSetup
     BOOST_CHECK_GT(stats.leaf_writes, 0U);
     BOOST_CHECK_EQUAL(stats.write_batches, stats.apply_calls);
     BOOST_CHECK_GE(stats.proof_p95_us, stats.proof_p50_us);
+    BOOST_CHECK_GE(stats.db_write_p95_us, stats.db_write_p50_us);
     BOOST_CHECK_GT(stats.disk_bytes, 0U);
     BOOST_CHECK_GT(stats.db_memory_bytes, 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(write_back_overlay_deterministic_replay, BasicTestingSetup)
+{
+    const fs::path path{m_path_root / "write_back_store"};
+    constexpr size_t CACHE_BYTES{2_MiB};
+    constexpr size_t WRITE_BACK_BYTES{512 * 1024};
+    constexpr size_t LEAF_CACHE_BYTES{128 * 1024};
+    node::utreexo::Forest oracle;
+    std::vector<kernel::utreexo::Hash> live;
+    uint64_t next_leaf{1};
+    {
+    node::utreexo::ForestStore store{
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/true,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+    BOOST_REQUIRE(store.Load().has_value());
+    const uint64_t initial_batches{store.GetStats().write_batches};
+
+    for (int height{0}; height < 40; ++height) {
+        std::vector<kernel::utreexo::Hash> deletions;
+        if (live.size() > 12) {
+            std::set<size_t> indexes{
+                static_cast<size_t>(height * 5 + 1) % live.size(),
+                static_cast<size_t>(height * 11 + 3) % live.size(),
+            };
+            for (const size_t index : indexes) deletions.push_back(live[index]);
+        }
+        std::vector<kernel::utreexo::Hash> additions;
+        for (int i{0}; i < 2 + height % 4; ++i) additions.push_back(LeafHash64(next_leaf++));
+
+        const auto expected_proof{oracle.Prove(deletions)};
+        BOOST_REQUIRE(expected_proof.has_value());
+        const auto applied{store.Apply(
+            BlockHash(static_cast<uint64_t>(height + 1)), height, deletions, additions)};
+        if (!applied) BOOST_FAIL(applied.error());
+        BOOST_CHECK(*applied == *expected_proof);
+        BOOST_REQUIRE(oracle.Modify(deletions, additions).has_value());
+        BOOST_CHECK(store.GetStump() == oracle.GetStump());
+
+        for (const auto& hash : deletions) {
+            const auto found{std::ranges::find(live, hash)};
+            BOOST_REQUIRE(found != live.end());
+            live.erase(found);
+        }
+        live.insert(live.end(), additions.begin(), additions.end());
+
+        if (!live.empty() && height % 7 == 0) {
+            const std::array<kernel::utreexo::Hash, 1> requested{live[height % live.size()]};
+            const auto proof{store.Prove(requested)};
+            BOOST_REQUIRE(proof.has_value());
+            BOOST_REQUIRE(store.GetStump().Verify(requested, *proof).has_value());
+        }
+    }
+
+    const auto dirty_stats{store.GetStats()};
+    BOOST_CHECK_EQUAL(dirty_stats.write_batches, initial_batches);
+    BOOST_CHECK_EQUAL(dirty_stats.logical_height, 39);
+    BOOST_CHECK_EQUAL(dirty_stats.flushed_height, -1);
+    BOOST_CHECK_EQUAL(dirty_stats.durable_height, -1);
+    BOOST_CHECK_GT(dirty_stats.overlay_bytes, 0U);
+    BOOST_CHECK_GT(dirty_stats.overlay_nodes, 0U);
+    BOOST_CHECK_EQUAL(dirty_stats.overlay_undos, 40U);
+    BOOST_CHECK_GT(dirty_stats.overlay_node_hits, 0U);
+    BOOST_CHECK_GT(dirty_stats.overlay_leaf_hits, 0U);
+
+    BOOST_REQUIRE(store.Flush().has_value());
+    const auto flushed_stats{store.GetStats()};
+    BOOST_CHECK_EQUAL(flushed_stats.write_batches, initial_batches + 1);
+    BOOST_CHECK_EQUAL(flushed_stats.logical_height, 39);
+    BOOST_CHECK_EQUAL(flushed_stats.flushed_height, 39);
+    BOOST_CHECK_EQUAL(flushed_stats.durable_height, 39);
+    BOOST_CHECK_EQUAL(flushed_stats.overlay_bytes, 0U);
+    BOOST_CHECK_EQUAL(flushed_stats.overlay_flushes, 1U);
+    BOOST_CHECK_EQUAL(flushed_stats.overlay_blocks_flushed, 40U);
+    BOOST_CHECK_GT(flushed_stats.node_writes_coalesced, 0U);
+    BOOST_CHECK_GT(flushed_stats.leaf_writes_coalesced, 0U);
+    BOOST_CHECK_LT(flushed_stats.node_writes, flushed_stats.node_write_requests);
+    BOOST_CHECK_LT(flushed_stats.leaf_writes, flushed_stats.leaf_write_requests);
+    }
+
+    node::utreexo::ForestStore restarted{
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/false,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+    const auto loaded{restarted.Load()};
+    if (!loaded) BOOST_FAIL(loaded.error());
+    BOOST_CHECK(restarted.GetStump() == oracle.GetStump());
+    BOOST_CHECK_EQUAL(restarted.GetHeight(), 39);
+}
+
+BOOST_FIXTURE_TEST_CASE(write_back_reorg_flush_and_crash_recovery, BasicTestingSetup)
+{
+    const fs::path path{m_path_root / "write_back_recovery_store"};
+    constexpr size_t CACHE_BYTES{2_MiB};
+    constexpr size_t WRITE_BACK_BYTES{512 * 1024};
+    constexpr size_t LEAF_CACHE_BYTES{64 * 1024};
+    const std::vector<kernel::utreexo::Hash> initial{
+        LeafHash64(1), LeafHash64(2), LeafHash64(3), LeafHash64(4),
+        LeafHash64(5), LeafHash64(6), LeafHash64(7), LeafHash64(8)};
+    const std::array<kernel::utreexo::Hash, 1> delete_one{initial[2]};
+    const std::array<kernel::utreexo::Hash, 1> add_one{LeafHash64(100)};
+    const std::array<kernel::utreexo::Hash, 1> delete_two{initial[5]};
+    const std::array<kernel::utreexo::Hash, 1> add_two{LeafHash64(101)};
+    kernel::utreexo::Stump durable_stump;
+
+    {
+        node::utreexo::ForestStore store{
+            path, CACHE_BYTES, /*memory=*/false, /*wipe=*/true,
+            node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+            WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+        BOOST_REQUIRE(store.Load().has_value());
+        BOOST_REQUIRE(store.Apply(BlockHash(1), 0, {}, initial).has_value());
+        BOOST_REQUIRE(store.Flush().has_value());
+        durable_stump = store.GetStump();
+
+        BOOST_REQUIRE(store.Apply(BlockHash(2), 1, delete_one, add_one).has_value());
+        const kernel::utreexo::Stump first_dirty{store.GetStump()};
+        BOOST_REQUIRE(store.Apply(BlockHash(3), 2, delete_two, add_two).has_value());
+        BOOST_CHECK_EQUAL(store.GetStats().durable_height, 0);
+
+        BOOST_REQUIRE(store.Rewind(BlockHash(3)).has_value());
+        BOOST_CHECK(store.GetStump() == first_dirty);
+        BOOST_REQUIRE(store.Rewind(BlockHash(2)).has_value());
+        BOOST_CHECK(store.GetStump() == durable_stump);
+        BOOST_CHECK_EQUAL(store.GetHeight(), 0);
+        BOOST_REQUIRE(store.Flush().has_value());
+
+        // Exercise the same two-block rewind after the dirty window has first
+        // crossed a durable boundary and its undo records come from LevelDB.
+        BOOST_REQUIRE(store.Apply(BlockHash(2), 1, delete_one, add_one).has_value());
+        BOOST_REQUIRE(store.Apply(BlockHash(3), 2, delete_two, add_two).has_value());
+        BOOST_REQUIRE(store.Flush().has_value());
+        BOOST_REQUIRE(store.Rewind(BlockHash(3)).has_value());
+        BOOST_REQUIRE(store.Rewind(BlockHash(2)).has_value());
+        BOOST_CHECK(store.GetStump() == durable_stump);
+        BOOST_REQUIRE(store.Flush().has_value());
+
+        // An unflushed logical tip is intentionally disposable. BaseIndex's
+        // durable locator remains at the old tip and will replay this bounded
+        // gap after an actual process crash.
+        BOOST_REQUIRE(store.Apply(BlockHash(2), 1, delete_one, add_one).has_value());
+        BOOST_REQUIRE(store.Apply(BlockHash(3), 2, delete_two, add_two).has_value());
+        BOOST_CHECK_EQUAL(store.GetHeight(), 2);
+        BOOST_CHECK_EQUAL(store.GetStats().durable_height, 0);
+    }
+
+    node::utreexo::ForestStore recovered{
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/false,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+    const auto loaded{recovered.Load()};
+    if (!loaded) BOOST_FAIL(loaded.error());
+    BOOST_CHECK_EQUAL(recovered.GetHeight(), 0);
+    BOOST_CHECK(recovered.GetStump() == durable_stump);
+}
+
+BOOST_FIXTURE_TEST_CASE(write_back_budget_and_leaf_cache_are_bounded, BasicTestingSetup)
+{
+    const fs::path path{m_path_root / "write_back_budget_store"};
+    constexpr size_t CACHE_BYTES{64 * 1024};
+    constexpr size_t WRITE_BACK_BYTES{4 * 1024};
+    // The conservative accounting deliberately gives this cache two entries.
+    constexpr size_t LEAF_CACHE_BYTES{384};
+    node::utreexo::ForestStore store{
+        path, CACHE_BYTES, /*memory=*/false, /*wipe=*/true,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        WRITE_BACK_BYTES, LEAF_CACHE_BYTES};
+    BOOST_REQUIRE(store.Load().has_value());
+    BOOST_CHECK_EQUAL(store.LeafCacheCapacity(), 2U);
+
+    std::vector<kernel::utreexo::Hash> leaves;
+    for (uint64_t value{1}; value <= 32; ++value) leaves.push_back(LeafHash64(value));
+    BOOST_REQUIRE(store.Apply(BlockHash(1), 0, {}, leaves).has_value());
+    auto stats{store.GetStats()};
+    BOOST_CHECK_GT(stats.overlay_budget_flushes, 0U);
+    BOOST_CHECK_EQUAL(stats.flushed_height, 0);
+    BOOST_CHECK_EQUAL(stats.durable_height, -1);
+    BOOST_CHECK_LE(stats.overlay_bytes, WRITE_BACK_BYTES);
+    BOOST_CHECK_LE(store.CachedLeafCount(), store.LeafCacheCapacity());
+
+    const uint64_t misses_before{stats.leaf_cache_misses};
+    const std::array<kernel::utreexo::Hash, 1> requested{leaves.front()};
+    BOOST_REQUIRE(store.GetLeafPositions(requested).has_value());
+    BOOST_REQUIRE(store.GetLeafPositions(requested).has_value());
+    const std::array<kernel::utreexo::Hash, 1> missing{LeafHash64(1'000)};
+    BOOST_REQUIRE(!store.GetLeafPositions(missing).has_value());
+    BOOST_REQUIRE(!store.GetLeafPositions(missing).has_value());
+    stats = store.GetStats();
+    BOOST_CHECK_GE(stats.leaf_cache_misses, misses_before + 2);
+    BOOST_CHECK_GE(stats.leaf_cache_hits, 2U);
+    BOOST_CHECK_GT(stats.leaf_cache_evictions, 0U);
+    BOOST_CHECK_LE(store.CachedLeafCount(), 2U);
+
+    BOOST_REQUIRE(store.Flush().has_value());
+    BOOST_CHECK_EQUAL(store.GetStats().durable_height, 0);
 }
 
 BOOST_FIXTURE_TEST_CASE(record_mode_restart_hash_all_and_rewind, BasicTestingSetup)
@@ -588,7 +841,8 @@ BOOST_FIXTURE_TEST_CASE(record_mode_avoids_repeated_ancestor_writes, BasicTestin
     const uint64_t record_writes{recorded.GetStats().node_writes - record_before};
     BOOST_CHECK_LT(record_writes, normal_writes);
 
-    BOOST_REQUIRE(recorded.FinishRecording().has_value());
+    const auto finished{recorded.FinishRecording()};
+    if (!finished) BOOST_FAIL(finished.error());
     BOOST_CHECK(recorded.GetStump() == normal.GetStump());
 }
 

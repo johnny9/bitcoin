@@ -38,6 +38,8 @@ inline constexpr size_t UTREEXO_PROOF_RETENTION{288};
 inline constexpr int64_t DEFAULT_UTREEXO_CACHE_MIB{512};
 inline constexpr int64_t MIN_UTREEXO_CACHE_MIB{4};
 inline constexpr int64_t MAX_UTREEXO_CACHE_MIB{16384};
+inline constexpr int64_t DEFAULT_UTREEXO_WRITE_BACK_MIB{0};
+inline constexpr int64_t DEFAULT_UTREEXO_LEAF_CACHE_MIB{0};
 
 enum class UtreexoMode {
     ROOTS,
@@ -74,6 +76,8 @@ struct UtreexoStorageInfo {
     uint64_t live_leaves{0};
     size_t cached_nodes{0};
     size_t cache_capacity{0};
+    size_t cached_leaves{0};
+    size_t leaf_cache_capacity{0};
     size_t retained_undo{0};
     uint64_t archive_bytes{0};
     uint64_t archived_proofs{0};
@@ -95,6 +99,8 @@ struct UtreexoPerformanceInfo {
     uint64_t max_block_us{0};
     uint64_t max_delta_us{0};
     uint64_t max_index_write_us{0};
+    uint64_t startup_rewound_blocks{0};
+    uint64_t startup_replayed_blocks{0};
     int target_height{-1};
     int64_t eta_seconds{-1};
 };
@@ -149,6 +155,8 @@ private:
     uint64_t m_last_db_bytes GUARDED_BY(m_mutex){0};
     node::utreexo::ForestStoreStats m_last_forest_stats GUARDED_BY(m_mutex);
     UtreexoProofServiceInfo m_proof_service GUARDED_BY(m_mutex);
+    uint64_t m_startup_rewound_blocks GUARDED_BY(m_mutex){0};
+    uint64_t m_startup_replayed_blocks GUARDED_BY(m_mutex){0};
     std::atomic<bool> m_proof_ready{false};
 
     bool ReconcileForest(const std::optional<interfaces::BlockRef>& block);
@@ -173,7 +181,8 @@ public:
                           ChainType chain_type, bool f_memory = false, bool f_wipe = false,
                           UtreexoMode mode = UtreexoMode::ROOTS,
                           std::span<const unsigned char> signet_challenge = {},
-                          std::optional<kernel::utreexo::Checkpoint> checkpoint_override = std::nullopt);
+                          std::optional<kernel::utreexo::Checkpoint> checkpoint_override = std::nullopt,
+                          size_t write_back_bytes = 0, size_t leaf_cache_bytes = 0);
 
     interfaces::Chain::NotifyOptions CustomOptions() override;
 

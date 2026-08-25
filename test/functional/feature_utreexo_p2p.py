@@ -26,12 +26,20 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, p2p_port, rpc_port
 from test_framework.wallet import MiniWallet
 
+UTREEXO_CACHE_ARGS = [
+    "-utreexocache=8",
+    "-utreexowriteback=1",
+    "-utreexoleafcache=1",
+]
+UTREEXO_ARCHIVE_ARGS = ["-utreexo=archive", *UTREEXO_CACHE_ARGS]
+UTREEXO_BRIDGE_ARGS = ["-utreexo=bridge", *UTREEXO_CACHE_ARGS]
+
 
 class UtreexoP2PTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 1
-        self.extra_args = [["-utreexo=archive"]]
+        self.extra_args = [UTREEXO_ARCHIVE_ARGS]
 
     def wait_for_index(self):
         self.wait_until(lambda: self.nodes[0].getindexinfo()["utreexo"]["synced"])
@@ -183,6 +191,9 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert_equal(info["proof_retention"], 0)
         assert_equal(info["forest"]["archived_proofs"], node.getblockcount() + 1)
         assert info["forest"]["archive_bytes"] > 0
+        assert_equal(info["forest"]["overlay"]["budget_bytes"], 1024 * 1024)
+        assert_equal(info["forest"]["overlay"]["durable_height"], node.getblockcount())
+        assert info["forest"]["leaf_cache_capacity"] > 0
         assert_equal(info["serving"], True)
 
         self.log.info("Advertise the service bits and serve the exact full proof over P2P")
@@ -334,7 +345,7 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert "uproof" not in peer.last_message
 
         self.log.info("Reload the append-only archive after reorg and serve oldest and newest proofs")
-        self.restart_node(0, ["-utreexo=archive"])
+        self.restart_node(0, UTREEXO_ARCHIVE_ARGS)
         self.wait_for_index()
         peer = node.add_p2p_connection(P2PInterface())
         genesis_hash = node.getblockhash(0)
@@ -351,7 +362,7 @@ class UtreexoP2PTest(BitcoinTestFramework):
         self.log.info("Advertise current-proof service and serve retained proofs in bridge mode")
         proof_path = node.chain_path / "indexes" / "utreexo" / "proofs"
         assert list(proof_path.glob("upr*.dat"))
-        self.restart_node(0, ["-utreexo=bridge", "-reindex-utreexo"])
+        self.restart_node(0, [*UTREEXO_BRIDGE_ARGS, "-reindex-utreexo"])
         assert not list(proof_path.glob("upr*.dat"))
         self.wait_for_index()
         bridge_info = node.getutreexoinfo()

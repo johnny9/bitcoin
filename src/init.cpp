@@ -563,6 +563,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-txospenderindex", strprintf("Maintain a transaction output spender index, used by the gettxspendingprevout rpc call (default: %u)", DEFAULT_TXOSPENDERINDEX), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexo=<mode>", strprintf("Maintain an experimental Utreexo index (0=disabled, roots=store per-block accumulator roots, bridge=retain and serve recent proofs, archive=retain and serve all block proofs; default: %s)", DEFAULT_UTREEXO_MODE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-utreexocache=<n>", strprintf("Memory budget in MiB for the Utreexo Forest database and bounded node cache (minimum: %d, default: %d)", MIN_UTREEXO_CACHE_MIB, DEFAULT_UTREEXO_CACHE_MIB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexowriteback=<n>", strprintf("EXPERIMENTAL: MiB of -utreexocache reserved for coalescing Forest updates across blocks (default: %d = disabled)", DEFAULT_UTREEXO_WRITE_BACK_MIB), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-utreexoleafcache=<n>", strprintf("EXPERIMENTAL: MiB of -utreexocache reserved for the Forest leaf-position cache (default: %d = disabled)", DEFAULT_UTREEXO_LEAF_CACHE_MIB), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex-utreexo", "Wipe and rebuild the Utreexo index, Forest, and proof archive", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blockfilterindex=<type>",
                  strprintf("Maintain an index of compact filters by block (default: %s, values: %s).", DEFAULT_BLOCKFILTERINDEX, ListBlockFilterTypes()) +
@@ -1036,6 +1038,17 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         utreexo_cache_mib > MAX_UTREEXO_CACHE_MIB) {
         return InitError(strprintf(_("-utreexocache must be between %d and %d MiB"),
                                    MIN_UTREEXO_CACHE_MIB, MAX_UTREEXO_CACHE_MIB));
+    }
+    const int64_t utreexo_write_back_mib{
+        args.GetIntArg("-utreexowriteback", DEFAULT_UTREEXO_WRITE_BACK_MIB)};
+    const int64_t utreexo_leaf_cache_mib{
+        args.GetIntArg("-utreexoleafcache", DEFAULT_UTREEXO_LEAF_CACHE_MIB)};
+    const int64_t utreexo_aux_cache_max{utreexo_cache_mib / 4};
+    if (utreexo_write_back_mib < 0 || utreexo_leaf_cache_mib < 0 ||
+        utreexo_write_back_mib > utreexo_aux_cache_max ||
+        utreexo_leaf_cache_mib > utreexo_aux_cache_max - utreexo_write_back_mib) {
+        return InitError(_("-utreexowriteback and -utreexoleafcache must be non-negative and "
+                           "their sum must not exceed one quarter of -utreexocache"));
     }
 
     // Signal NODE_P2P_V2 if BIP324 v2 transport is enabled.
@@ -1987,12 +2000,17 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     if (utreexo_mode == "roots" || utreexo_mode == "bridge" || utreexo_mode == "archive") {
         const size_t utreexo_cache{static_cast<size_t>(
             args.GetIntArg("-utreexocache", DEFAULT_UTREEXO_CACHE_MIB)) * 1_MiB};
+        const size_t utreexo_write_back{static_cast<size_t>(
+            args.GetIntArg("-utreexowriteback", DEFAULT_UTREEXO_WRITE_BACK_MIB)) * 1_MiB};
+        const size_t utreexo_leaf_cache{static_cast<size_t>(
+            args.GetIntArg("-utreexoleafcache", DEFAULT_UTREEXO_LEAF_CACHE_MIB)) * 1_MiB};
         g_utreexo_index = std::make_unique<UtreexoIndex>(
             interfaces::MakeChain(node), utreexo_cache, chainman.GetParams().GetChainType(),
             false, do_reindex || args.GetBoolArg("-reindex-utreexo", false),
             utreexo_mode == "archive" ? UtreexoMode::ARCHIVE :
                 (utreexo_mode == "bridge" ? UtreexoMode::BRIDGE : UtreexoMode::ROOTS),
-            chainman.GetParams().GetConsensus().signet_challenge);
+            chainman.GetParams().GetConsensus().signet_challenge, std::nullopt,
+            utreexo_write_back, utreexo_leaf_cache);
         node.indexes.emplace_back(g_utreexo_index.get());
     }
 

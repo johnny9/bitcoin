@@ -74,7 +74,10 @@ class UtreexoIndexTest(BitcoinTestFramework):
         ]):
             self.start_node(0, ["-utreexo=roots"])
             self.wait_for_index()
-        assert_equal(node.getutreexoinfo()["state"], expected_state)
+        recovery_info = node.getutreexoinfo()
+        assert_equal(recovery_info["state"], expected_state)
+        assert_equal(recovery_info["performance"]["startup_replayed_blocks"], 2)
+        assert_equal(recovery_info["performance"]["startup_rewound_blocks"], 0)
 
         self.log.info("Recover when the Forest is ahead of the durable BaseIndex marker")
         self.stop_node(0)
@@ -87,7 +90,10 @@ class UtreexoIndexTest(BitcoinTestFramework):
         ]):
             self.start_node(0, ["-utreexo=roots"])
             self.wait_for_index()
-        assert_equal(node.getutreexoinfo()["state"], expected_state)
+        recovery_info = node.getutreexoinfo()
+        assert_equal(recovery_info["state"], expected_state)
+        assert_equal(recovery_info["performance"]["startup_replayed_blocks"], 0)
+        assert_equal(recovery_info["performance"]["startup_rewound_blocks"], 2)
 
         self.log.info("Reject an unknown Utreexo mode")
         self.stop_node(0)
@@ -99,10 +105,34 @@ class UtreexoIndexTest(BitcoinTestFramework):
             extra_args=["-utreexo=roots", "-utreexocache=3"],
             expected_msg="Error: -utreexocache must be between 4 and 16384 MiB",
         )
+        node.assert_start_raises_init_error(
+            extra_args=["-utreexo=roots", "-utreexowriteback=-1"],
+            expected_msg="Error: -utreexowriteback and -utreexoleafcache must be non-negative and their sum must not exceed one quarter of -utreexocache",
+        )
+        node.assert_start_raises_init_error(
+            extra_args=[
+                "-utreexo=roots",
+                "-utreexocache=8",
+                "-utreexowriteback=2",
+                "-utreexoleafcache=1",
+            ],
+            expected_msg="Error: -utreexowriteback and -utreexoleafcache must be non-negative and their sum must not exceed one quarter of -utreexocache",
+        )
 
         self.log.info("Rebuild only the Utreexo index from retained block and undo data")
-        self.start_node(0, ["-utreexo=roots", "-utreexocache=4", "-reindex-utreexo"])
+        self.start_node(0, [
+            "-utreexo=roots",
+            "-utreexocache=8",
+            "-utreexowriteback=1",
+            "-utreexoleafcache=1",
+            "-reindex-utreexo",
+        ])
         self.wait_for_index()
+        optimized_info = node.getutreexoinfo()
+        assert_equal(len(optimized_info["state"]["digest"]), 64)
+        assert_equal(optimized_info["forest"]["overlay"]["budget_bytes"], 1024 * 1024)
+        assert optimized_info["forest"]["leaf_cache_capacity"] > 0
+        assert optimized_info["forest"]["overlay"]["durability_barriers"] > 0
 
 
 if __name__ == "__main__":

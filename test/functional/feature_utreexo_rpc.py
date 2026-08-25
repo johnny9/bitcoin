@@ -14,12 +14,19 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet
 
+UTREEXO_BRIDGE_ARGS = [
+    "-utreexo=bridge",
+    "-utreexocache=8",
+    "-utreexowriteback=1",
+    "-utreexoleafcache=1",
+]
+
 
 class UtreexoRPCTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 1
-        self.extra_args = [["-utreexo=bridge"]]
+        self.extra_args = [UTREEXO_BRIDGE_ARGS]
 
     def wait_for_index(self):
         self.wait_until(lambda: self.nodes[0].getindexinfo()["utreexo"]["synced"])
@@ -52,14 +59,15 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert_equal(info["best_block_hash"], node.getbestblockhash())
         assert info["forest"]["nodes"] >= info["forest"]["live_leaves"]
         assert info["forest"]["cached_nodes"] <= info["forest"]["cache_capacity"]
+        assert info["forest"]["cached_leaves"] <= info["forest"]["leaf_cache_capacity"]
+        assert info["forest"]["leaf_cache_capacity"] > 0
         assert info["forest"]["retained_undo"] <= node.getblockcount() + 1
         cache = info["forest"]["cache"]
-        assert cache["hits"] > 0
-        assert cache["misses"] > 0
+        assert cache["hits"] + cache["overlay_node_hits"] > 0
         assert 0 <= cache["hit_rate"] <= 1
         io = info["forest"]["io"]
-        assert io["node_reads"] > 0
-        assert io["leaf_reads"] > 0
+        assert io["node_reads"] + cache["overlay_node_hits"] > 0
+        assert io["leaf_reads"] + cache["overlay_leaf_hits"] > 0
         assert io["node_writes"] > 0
         assert io["leaf_writes"] > 0
         assert io["write_batches"] > 0
@@ -69,6 +77,12 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert latency["proof_calls"] >= latency["apply_calls"]
         assert_equal(latency["proof_failures"], 0)
         assert latency["proof_p95"] >= latency["proof_p50"]
+        assert latency["db_write_p95"] >= latency["db_write_p50"]
+        overlay = info["forest"]["overlay"]
+        assert_equal(overlay["budget_bytes"], 1024 * 1024)
+        assert_equal(overlay["logical_height"], node.getblockcount())
+        assert_equal(overlay["durable_height"], node.getblockcount())
+        assert overlay["durability_barriers"] > 0
         assert info["forest"]["database"]["disk_bytes"] > 0
         performance = info["performance"]
         assert_equal(performance["target_height"], node.getblockcount())
@@ -179,7 +193,7 @@ class UtreexoRPCTest(BitcoinTestFramework):
             assert_equal(invalid["valid"], False)
 
         self.log.info("Reload the retained proof from disk")
-        self.restart_node(0, ["-utreexo=bridge"])
+        self.restart_node(0, UTREEXO_BRIDGE_ARGS)
         self.wait_for_index()
         assert_equal(node.getutreexoproof(proof_block_hash), block_proof)
 
@@ -200,7 +214,7 @@ class UtreexoRPCTest(BitcoinTestFramework):
         retention = node.getutreexoinfo()["proof_retention"]
         self.generate(wallet, retention * 2)
         self.wait_for_index()
-        self.restart_node(0, ["-utreexo=bridge"])
+        self.restart_node(0, UTREEXO_BRIDGE_ARGS)
         self.wait_for_index()
         assert_equal(node.getutreexoinfo()["forest"]["retained_undo"], retention * 2)
         old_tip = node.getblockcount()

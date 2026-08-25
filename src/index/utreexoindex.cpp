@@ -222,7 +222,8 @@ std::unique_ptr<UtreexoIndex> g_utreexo_index;
 UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_cache_size,
                            ChainType chain_type, bool f_memory, bool f_wipe, UtreexoMode mode,
                            std::span<const unsigned char> signet_challenge,
-                           std::optional<kernel::utreexo::Checkpoint> checkpoint_override)
+                           std::optional<kernel::utreexo::Checkpoint> checkpoint_override,
+                           size_t write_back_bytes, size_t leaf_cache_bytes)
     : BaseIndex(std::move(chain), "utreexo", "utreexoidx"),
       m_mode{mode},
       m_checkpoint{checkpoint_override ? std::move(checkpoint_override) :
@@ -242,7 +243,9 @@ UtreexoIndex::UtreexoIndex(std::unique_ptr<interfaces::Chain> chain, size_t n_ca
     m_db = std::make_unique<BaseIndex::DB>(path / "db", db_cache, f_memory, f_wipe,
                                            /*f_obfuscate=*/false, /*f_bloom=*/false);
     m_forest = std::make_unique<node::utreexo::ForestStore>(
-        path / "forest", forest_cache, f_memory, f_wipe);
+        path / "forest", forest_cache, f_memory, f_wipe,
+        node::utreexo::ForestStore::DEFAULT_UNDO_RETENTION,
+        write_back_bytes, leaf_cache_bytes);
     if (IsArchive()) {
         m_proof_store = std::make_unique<node::utreexo::ProofStore>(path / "proofs");
     }
@@ -373,6 +376,10 @@ bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& bl
         LogInfo("%s Forest startup reconciliation: rewound=%d replayed=%d target_height=%d\n",
                 GetName(), rewound_blocks, replayed_blocks, target_height);
     }
+    if (reconciled) {
+        m_startup_rewound_blocks += rewound_blocks;
+        m_startup_replayed_blocks += replayed_blocks;
+    }
     return reconciled;
 }
 
@@ -487,10 +494,21 @@ void UtreexoIndex::MaybeLogPerformance(int height)
     const uint64_t cache_lookups{cache_hits + cache_misses};
     const double cache_hit_percent{cache_lookups == 0 ? 0 :
         100.0 * static_cast<double>(cache_hits) / cache_lookups};
+    const uint64_t leaf_cache_hits{CounterDelta(
+        forest.leaf_cache_hits, m_last_forest_stats.leaf_cache_hits)};
+    const uint64_t leaf_cache_misses{CounterDelta(
+        forest.leaf_cache_misses, m_last_forest_stats.leaf_cache_misses)};
+    const uint64_t leaf_cache_lookups{leaf_cache_hits + leaf_cache_misses};
+    const double leaf_cache_hit_percent{leaf_cache_lookups == 0 ? 0 :
+        100.0 * static_cast<double>(leaf_cache_hits) / leaf_cache_lookups};
     const uint64_t node_reads{CounterDelta(forest.node_db_reads, m_last_forest_stats.node_db_reads)};
     const uint64_t leaf_reads{CounterDelta(forest.leaf_db_reads, m_last_forest_stats.leaf_db_reads)};
     const uint64_t node_writes{CounterDelta(forest.node_writes, m_last_forest_stats.node_writes)};
     const uint64_t leaf_writes{CounterDelta(forest.leaf_writes, m_last_forest_stats.leaf_writes)};
+    const uint64_t node_coalesced{CounterDelta(
+        forest.node_writes_coalesced, m_last_forest_stats.node_writes_coalesced)};
+    const uint64_t leaf_coalesced{CounterDelta(
+        forest.leaf_writes_coalesced, m_last_forest_stats.leaf_writes_coalesced)};
     const uint64_t apply_calls{CounterDelta(forest.apply_calls, m_last_forest_stats.apply_calls)};
     const uint64_t apply_us{CounterDelta(forest.apply_total_us, m_last_forest_stats.apply_total_us)};
     const uint64_t record_calls{CounterDelta(forest.record_calls, m_last_forest_stats.record_calls)};
@@ -512,8 +530,10 @@ void UtreexoIndex::MaybeLogPerformance(int height)
     LogInfo("Utreexo performance: height=%d/%d progress=%.2f%% rate=%.2f blocks/s "
             "eta=%.1f min add=%.1f/s del=%.1f/s block=%.2f ms delta=%.2f ms "
             "forest=%.2f ms forestdb=%.2f ms indexdb=%.2f ms proof_p95=%.2f ms "
-            "cache=%.1f%% (%u/%u) reads=%u/%u writes=%u/%u disk=%.2f GiB "
-            "growth=%.2f MiB/s compaction=%.2f s sync=%u stalls=%u\n",
+            "cache=%.1f%% (%u/%u) leafcache=%.1f%% (%u/%u) reads=%u/%u "
+            "writes=%u/%u coalesced=%u/%u overlay=%.2f MiB (%u/%u/%u) "
+            "tips=%d/%d/%d disk=%.2f GiB growth=%.2f MiB/s compaction=%.2f s "
+            "sync=%u stalls=%u\n",
             height, target_height, progress, m_last_blocks_per_second, eta_seconds / 60,
             m_last_additions_per_second, m_last_deletions_per_second,
             static_cast<double>(m_window_block_us) / m_window_blocks / 1'000,
@@ -522,8 +542,13 @@ void UtreexoIndex::MaybeLogPerformance(int height)
             db_writes == 0 ? 0 : static_cast<double>(db_write_us) / db_writes / 1'000,
             static_cast<double>(m_window_index_write_us) / m_window_blocks / 1'000,
             static_cast<double>(forest.proof_p95_us) / 1'000,
-            cache_hit_percent, cache_hits, cache_lookups, node_reads, leaf_reads,
-            node_writes, leaf_writes, static_cast<double>(forest.disk_bytes) / (1ULL << 30),
+            cache_hit_percent, cache_hits, cache_lookups,
+            leaf_cache_hit_percent, leaf_cache_hits, leaf_cache_lookups,
+            node_reads, leaf_reads, node_writes, leaf_writes, node_coalesced, leaf_coalesced,
+            static_cast<double>(forest.overlay_bytes) / 1_MiB,
+            forest.overlay_nodes, forest.overlay_leaves, forest.overlay_undos,
+            forest.logical_height, forest.flushed_height, forest.durable_height,
+            static_cast<double>(forest.disk_bytes) / (1ULL << 30),
             m_last_db_growth_bytes_per_second / (1ULL << 20),
             static_cast<double>(compaction_us) / 1'000'000, sync_writes, write_stalls);
 
@@ -906,6 +931,8 @@ UtreexoStorageInfo UtreexoIndex::GetStorageInfo() const
         .live_leaves = m_forest->LeafCount(),
         .cached_nodes = m_forest->CachedNodeCount(),
         .cache_capacity = m_forest->NodeCacheCapacity(),
+        .cached_leaves = m_forest->CachedLeafCount(),
+        .leaf_cache_capacity = m_forest->LeafCacheCapacity(),
         .retained_undo = m_forest->UndoCount(),
         .archive_bytes = m_proof_store ? m_proof_store->DiskUsage() : 0,
         .archived_proofs = m_proof_store && m_forest->GetHeight() >= 0 ?
@@ -945,6 +972,8 @@ UtreexoPerformanceInfo UtreexoIndex::GetPerformanceInfo() const
         .max_block_us = m_block_max_us,
         .max_delta_us = m_delta_max_us,
         .max_index_write_us = m_index_write_max_us,
+        .startup_rewound_blocks = m_startup_rewound_blocks,
+        .startup_replayed_blocks = m_startup_replayed_blocks,
         .target_height = target_height,
         .eta_seconds = eta_seconds,
     };
