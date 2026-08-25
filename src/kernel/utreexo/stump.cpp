@@ -381,6 +381,13 @@ util::Expected<std::vector<unsigned char>, Error> Stump::Serialize() const
     return output;
 }
 
+util::Expected<Hash, Error> Stump::StateDigest() const
+{
+    const auto serialized{Serialize()};
+    if (!serialized) return util::Unexpected{serialized.error()};
+    return TaggedHash("UtreexoStateV1", *serialized);
+}
+
 util::Expected<Stump, Error> Stump::Deserialize(std::span<const unsigned char> data)
 {
     Reader reader{data};

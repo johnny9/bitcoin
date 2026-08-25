@@ -198,6 +198,10 @@ BOOST_AUTO_TEST_CASE(serialization_roundtrip)
     const auto stump_roundtrip{Stump::Deserialize(*stump_bytes)};
     BOOST_REQUIRE(stump_roundtrip.has_value());
     BOOST_CHECK(*stump_roundtrip == stump);
+    const auto state_digest{stump.StateDigest()};
+    BOOST_REQUIRE(state_digest.has_value());
+    BOOST_CHECK_EQUAL(HexStr(*state_digest),
+        "31524a33e6647a29b037c9397735b963a3a8c82a0928cc3d107a5aa01fc27ed5");
 
     const Proof proof{
         .targets = {5, 3, 1},

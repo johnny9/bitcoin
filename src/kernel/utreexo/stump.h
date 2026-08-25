@@ -48,6 +48,9 @@ struct Stump {
     /** Serialize as num_leaves, root count, then raw roots, all with fixed-width counts. */
     util::Expected<std::vector<unsigned char>, Error> Serialize() const;
 
+    /** Tagged digest of the canonical serialized accumulator state. */
+    util::Expected<Hash, Error> StateDigest() const;
+
     /** Deserialize the fixed-width internal format with root and shape bounds. */
     static util::Expected<Stump, Error> Deserialize(std::span<const unsigned char> data);
 };
