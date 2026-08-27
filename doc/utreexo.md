@@ -250,6 +250,44 @@ LevelDB table and compaction byte counts inherit the precision of LevelDB's stat
 These diagnostics do not enable additional debug categories and are available in every enabled
 mode.
 
+### Long-term metrics recording
+
+`contrib/utreexo/utreexo_metrics.py` records the machine-readable diagnostics as one durable JSON
+object per line. Each sample contains the complete results of `getutreexoinfo`, `getindexinfo`,
+`getblockchaininfo`, and `getnetworkinfo`; individual RPC latency and errors; bitcoind RSS, swap,
+thread, CPU, syscall, and storage-I/O counters; bitcoind cgroup CPU, memory, swap, I/O, and memory
+events; host memory, load, and datadir filesystem capacity; the deployed binary version and SHA256;
+and derived checkpoint, tip, logical, and durable heights.
+An RPC failure is recorded in the sample instead of creating a silent gap. The cookie is consumed
+by `bitcoin-cli` and is never read or written to the metrics file.
+
+For a single snapshot:
+
+```sh
+contrib/utreexo/utreexo_metrics.py \
+  --bitcoin-cli=build-utreexo/bin/bitcoin-cli \
+  --bitcoind=build-utreexo/bin/bitcoind \
+  --datadir=/var/lib/bitcoind \
+  --pid-file=/run/bitcoind/bitcoind.pid \
+  --output=utreexo-metrics.jsonl --once
+```
+
+The default continuous interval is five minutes. Every line is flushed and `fsync`ed before the
+next sample; use `--no-fsync` only when losing the final sample during a crash is acceptable. The
+collector does not rotate or delete data. Configure `logrotate` according to the desired retention
+period, and rotate with `copytruncate` because the collector opens the output only for each append.
+The example `contrib/init/utreexo-metrics.service` runs it as the `bitcoin` user with idle I/O
+priority. Adjust its installation paths before enabling it.
+
+For example, inspect the recorded progress without transforming or discarding the source data:
+
+```sh
+jq -r '[.collected_at, .derived.forest_logical_height,
+        .derived.blocks_to_checkpoint, .derived.blocks_to_tip,
+        .rpc.getutreexoinfo.performance.blocks_per_second,
+        .process.vm_rss_bytes] | @tsv' utreexo-metrics.jsonl
+```
+
 The on-disk format is experimental. After a format change or an unrecoverable marker mismatch,
 restart once with `-reindex-utreexo` to wipe the Utreexo index, Forest, and any archive proof files,
 then rebuild them from Core's retained blocks. Unrelated files in the proof directory are preserved.
