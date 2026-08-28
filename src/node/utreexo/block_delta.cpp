@@ -9,7 +9,6 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <undo.h>
-#include <validation.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -97,7 +96,6 @@ util::Expected<BlockDelta, BlockDeltaError> ComputeBlockDelta(
 
     for (const auto& tx : block.vtx) {
         const bool is_coinbase{tx->IsCoinBase()};
-        if (is_coinbase && IsBIP30Unspendable(block_hash, height)) continue;
 
         const Txid txid{tx->GetHash()};
         for (uint32_t output_index{0}; output_index < tx->vout.size(); ++output_index) {

@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include <boost/test/unit_test.hpp>
 
@@ -100,7 +101,7 @@ BOOST_AUTO_TEST_CASE(delta_exclusions_and_ordering)
     BOOST_CHECK_EQUAL(result->additions[1].amount, 25U);
 }
 
-BOOST_AUTO_TEST_CASE(genesis_and_bip30_exclusions)
+BOOST_AUTO_TEST_CASE(genesis_exclusion_and_bip30_addition)
 {
     CBlock block;
     block.vtx.push_back(MakeCoinbase());
@@ -112,10 +113,21 @@ BOOST_AUTO_TEST_CASE(genesis_and_bip30_exclusions)
     BOOST_CHECK(genesis->deletions.empty());
     BOOST_CHECK(genesis->additions.empty());
 
-    const uint256 bip30_hash{"00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e"};
-    const auto bip30{node::utreexo::ComputeBlockDelta(block, undo, 91722, bip30_hash, resolver)};
-    BOOST_REQUIRE(bip30.has_value());
-    BOOST_CHECK(bip30->additions.empty());
+    const std::pair<int, uint256> historical_coinbases[]{
+        {91722, uint256{"00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e"}},
+        {91812, uint256{"00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f"}},
+    };
+    for (const auto& [height, block_hash] : historical_coinbases) {
+        const auto bip30{node::utreexo::ComputeBlockDelta(
+            block, undo, height, block_hash, resolver)};
+        BOOST_REQUIRE(bip30.has_value());
+        BOOST_REQUIRE_EQUAL(bip30->additions.size(), 1U);
+        BOOST_CHECK(bip30->additions.front().block_hash == block_hash);
+        BOOST_CHECK(bip30->additions.front().outpoint ==
+                    COutPoint(block.vtx.front()->GetHash(), 0));
+        BOOST_CHECK(bip30->additions.front().is_coinbase);
+        BOOST_CHECK_EQUAL(bip30->additions.front().height, height);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(reject_malformed_undo_and_missing_hash)

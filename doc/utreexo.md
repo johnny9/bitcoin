@@ -60,14 +60,14 @@ The following outputs are excluded:
 
 - scripts beginning with `OP_RETURN`;
 - scripts longer than 10,000 bytes;
-- outputs created and spent in the same block; and
-- the outputs created by the coinbase transactions at mainnet heights 91,722 and
-  91,812 that were later overwritten by the historical BIP30 duplicate transactions.
+- outputs created and spent in the same block.
 
 Same-block spends are omitted from both additions and deletion proofs. Remaining deletions
 are applied as one batch before additions. Additions retain block transaction order and output
-order. The block-delta implementation must use Core's `IsBIP30Unspendable()` behavior rather
-than duplicating the historical block identifiers.
+order. The coinbase outputs created at mainnet heights 91,722 and 91,812 are added to the
+accumulator even though their transaction IDs were later duplicated. Their creating block hash
+makes the Utreexo leaves distinct from the replacement outputs. The original leaves remain
+unspendable, matching Floresta and utreexod's historical BIP30 handling.
 
 ## Interoperability fixtures
 
