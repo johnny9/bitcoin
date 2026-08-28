@@ -16,10 +16,8 @@ The initial implementation is based on:
 Any incompatible change in those drafts requires an explicit profile change and new
 cross-implementation vectors.
 
-Mainnet performance observations, optimization sequencing, and the proposed
-AssumeUtreexo export/import workflow are tracked in
-[Utreexo future work](utreexo-future-work.md). That work is gated on first proving the
-current implementation at the pinned mainnet checkpoint and serving compatible proofs.
+Mainnet performance observations, optimization sequencing, and the remaining Floresta
+AssumeUtreexo import workflow are tracked in [Utreexo future work](utreexo-future-work.md).
 
 The safety checkpoints in this profile are copied from the pinned Floresta revision, not
 silently updated to a newer release. Mainnet is pinned at height 939,969 and default signet at
@@ -293,6 +291,13 @@ restart once with `-reindex-utreexo` to wipe the Utreexo index, Forest, and any 
 then rebuild them from Core's retained blocks. Unrelated files in the proof directory are preserved.
 Do not use that option when the required historical block or undo files have been pruned.
 
+The corrected historical BIP30 leaf stream uses index format 3. An index created by an earlier
+candidate is rejected at startup and must be rebuilt explicitly with `-reindex-utreexo`; it is
+never silently reused or automatically wiped. A compatibility-checkpoint mismatch is durably
+latched before the index stops. Subsequent service restarts fail immediately without repeating the
+Forest scan or `HashAll`, and the log preserves the actual leaf count and every differing root.
+Only an explicit Utreexo reindex clears that latch.
+
 ## Bridge, archive, and Floresta compatibility
 
 `-utreexo=bridge` uses the same validated-chain index and durable Forest, and enables proof
@@ -314,6 +319,8 @@ The bridge stores each indexed block's canonical deletion targets, sibling hashe
 committed deletion leaves. It exposes:
 
 - `getutreexoinfo` for mode, sync, Forest tip, Stump, and retention status;
+- `getutreexoassumestate` for a canonical compact-node bootstrap manifest;
+- `dumputreexoassumestate` for an atomic JSON manifest export;
 - `getutreexoroots` for the Stump after an active-chain block;
 - `getutreexoproof` for a retained block proof and full deletion leaves;
 - `getutreexotxproof` for a proof of a raw transaction's confirmed inputs, with unconfirmed
@@ -323,6 +330,44 @@ committed deletion leaves. It exposes:
 Accumulator hashes in these RPCs are hex encoded in serialization order. User-facing block
 hashes and transaction IDs retain Bitcoin's usual display order. Block proof consumers derive
 addition hashes from the Bitcoin block; additions are not a new Bitcoin block commitment.
+
+### AssumeUtreexo export
+
+`getutreexoassumestate [blockhash_or_height]` exports the Stump after an active-chain block.
+The default is tip minus six. `dumputreexoassumestate path [blockhash_or_height]` writes the
+same JSON atomically, resolves relative paths inside the network data directory, and refuses to
+overwrite either a completed or incomplete file.
+
+Export is available only in synchronized bridge or archive mode after the compatibility
+checkpoint is verified and record mode has finished. A bridge snapshot is rejected if any block
+after it has already fallen outside the guaranteed 288-proof window. The manifest identifies the
+available proof range so a consumer can reject stale data before beginning synchronization.
+
+The `state_id` is tagged SHA-512/256 over the trust-critical fields. Its canonical preimage is:
+
+| Field | Encoding |
+|---|---|
+| Version | unsigned 32-bit little endian (`1`) |
+| Network | one byte: main `0`, testnet3 `1`, signet `2`, regtest `3`, testnet4 `4` |
+| Profile | one-byte length followed by printable ASCII bytes |
+| Genesis block hash | 32 bytes in Bitcoin serialization order |
+| Height | unsigned 32-bit little endian |
+| Snapshot block hash | 32 bytes in Bitcoin serialization order |
+| Chainwork | 32-byte unsigned integer, little endian |
+| Stump | `NumLeaves`, root count, then ordered roots using the fixed-width format above |
+
+The preimage is hashed using the `UtreexoAssumeStateV1` tag. JSON block hashes and chainwork use
+their usual display order; accumulator roots and `state_id` use serialization-order hex. Network,
+genesis, profile, height, block hash, chainwork, leaf count, and roots are therefore all committed.
+Producer version and the live proof range are informational and deliberately excluded from the
+stable identity.
+
+The digest detects corruption and names the assumed state; it does not establish trust. A compact
+consumer must pin the `state_id`, obtain it from a trusted publisher, or compare independent
+producers. It must still validate the proof-of-work header chain and confirm that the snapshot
+block is on its selected best-work chain. This manifest is sufficient for a proof consumer, not
+for another proof-producing Core bridge, which also needs the complete Forest and leaf-position
+index.
 
 The public retention guarantee is the most recent 288 active-chain block proofs. Internally the
 bridge keeps a second 288-block window so the advertised window remains available through a

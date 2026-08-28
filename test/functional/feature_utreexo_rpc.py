@@ -4,9 +4,11 @@
 # file COPYING or https://opensource.org/license/mit-license.php.
 """Exercise Utreexo bridge block/current proofs, verification, restart, and reorg behavior."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 from test_framework.blocktools import COINBASE_MATURITY
@@ -40,6 +42,24 @@ class UtreexoRPCTest(BitcoinTestFramework):
             proof["targets"],
             proof["hashes"],
         )
+
+    @staticmethod
+    def assume_state_id(manifest):
+        network_id = {"main": 0, "test": 1, "signet": 2, "regtest": 3, "testnet4": 4}
+        profile = manifest["compatibility_profile"].encode("ascii")
+        state = manifest["state"]
+        preimage = b"".join([
+            struct.pack("<IBB", manifest["version"], network_id[manifest["network"]], len(profile)),
+            profile,
+            bytes.fromhex(manifest["genesis_blockhash"])[::-1],
+            struct.pack("<I", manifest["height"]),
+            bytes.fromhex(manifest["blockhash"])[::-1],
+            int(manifest["chainwork"], 16).to_bytes(32, "little"),
+            struct.pack("<QQ", state["num_leaves"], len(state["roots"])),
+            b"".join(bytes.fromhex(root) for root in state["roots"]),
+        ])
+        tag_hash = hashlib.sha512(b"UtreexoAssumeStateV1").digest()
+        return hashlib.new("sha512_256", tag_hash + tag_hash + preimage).hexdigest()
 
     def run_test(self):
         node = self.nodes[0]
@@ -78,6 +98,37 @@ class UtreexoRPCTest(BitcoinTestFramework):
         assert_equal(latency["proof_failures"], 0)
         assert latency["proof_p95"] >= latency["proof_p50"]
         assert latency["db_write_p95"] >= latency["db_write_p50"]
+
+        self.log.info("Export a checksummed AssumeUtreexo state inside the proof window")
+        assume_state = node.getutreexoassumestate()
+        assume_height = node.getblockcount() - 6
+        assume_hash = node.getblockhash(assume_height)
+        assert_equal(assume_state["format"], "utreexo-assume-state")
+        assert_equal(assume_state["version"], 1)
+        assert_equal(assume_state["network"], "regtest")
+        assert_equal(assume_state["genesis_blockhash"], node.getblockhash(0))
+        assert_equal(assume_state["compatibility_profile"], "floresta-4056f7ec")
+        assert_equal(assume_state["height"], assume_height)
+        assert_equal(assume_state["blockhash"], assume_hash)
+        assert_equal(assume_state["chainwork"], node.getblockheader(assume_hash)["chainwork"])
+        assert_equal(assume_state["state"], node.getutreexoroots(assume_height)["state"])
+        assert_equal(len(assume_state["state_id"]), 64)
+        assert_equal(assume_state["state_id"], self.assume_state_id(assume_state))
+        assert_equal(assume_state["proofs"]["mode"], "bridge")
+        assert_equal(assume_state["proofs"]["last_height"], node.getblockcount())
+        assert_equal(assume_state["assumed"], True)
+
+        export = node.dumputreexoassumestate("assume-utreexo.json")
+        export_path = Path(export["path"])
+        assert_equal(export_path, node.chain_path / "assume-utreexo.json")
+        assert_equal(json.loads(export_path.read_text(encoding="utf8")), assume_state)
+        assert_equal(export["state_id"], assume_state["state_id"])
+        assert_raises_rpc_error(
+            -8,
+            "already exists",
+            node.dumputreexoassumestate,
+            "assume-utreexo.json",
+        )
         overlay = info["forest"]["overlay"]
         assert_equal(overlay["budget_bytes"], 1024 * 1024)
         assert_equal(overlay["logical_height"], node.getblockcount())
@@ -226,6 +277,12 @@ class UtreexoRPCTest(BitcoinTestFramework):
         )
         for height in range(old_tip - retention + 1, old_tip + 1):
             assert_equal(node.getutreexoproof(height)["height"], height)
+        assert_raises_rpc_error(
+            -8,
+            "older than the guaranteed proof-retention window",
+            node.getutreexoassumestate,
+            old_tip - retention - 1,
+        )
 
         invalidate_height = old_tip - 99
         invalidated = node.getblockhash(invalidate_height)
@@ -248,6 +305,11 @@ class UtreexoRPCTest(BitcoinTestFramework):
             "requires -utreexo=bridge",
             node.getutreexoproof,
             node.getbestblockhash(),
+        )
+        assert_raises_rpc_error(
+            -1,
+            "requires -utreexo=bridge",
+            node.getutreexoassumestate,
         )
 
 

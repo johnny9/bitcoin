@@ -87,6 +87,7 @@ target_link_libraries(bitcoin_consensus
 )
 
 add_library(bitcoin_utreexo STATIC EXCLUDE_FROM_ALL
+  kernel/utreexo/assume.cpp
   kernel/utreexo/checkpoint.cpp
   kernel/utreexo/hash.cpp
   kernel/utreexo/leaf.cpp

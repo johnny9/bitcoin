@@ -125,6 +125,7 @@ add_executable(test_bitcoin
   txvalidation_tests.cpp
   txvalidationcache_tests.cpp
   uint256_tests.cpp
+  utreexo_assume_tests.cpp
   utreexo_block_tests.cpp
   utreexo_checkpoint_tests.cpp
   utreexo_forest_tests.cpp

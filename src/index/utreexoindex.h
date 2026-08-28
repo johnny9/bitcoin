@@ -115,6 +115,11 @@ struct UtreexoProofServiceInfo {
     uint64_t max_us{0};
 };
 
+struct UtreexoProofRange {
+    int first_height{0};
+    int last_height{0};
+};
+
 /**
  * Index validated blocks into the Utreexo accumulator and retain the Stump at
  * every indexed block. Bridge mode additionally exposes current and retained
@@ -165,6 +170,8 @@ private:
                               int committed_height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool ValidateCheckpoint(const std::optional<interfaces::BlockRef>& block)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void LatchCheckpointFailure(std::string reason, int height, const uint256& block_hash,
+                                const UtreexoState& state) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ResetPerformance() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void MaybeLogPerformance(int height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool AllowPrune() const override { return true; }
@@ -193,6 +200,8 @@ public:
     bool IsProofReady() const { return m_proof_ready.load(); }
     bool CanServeProofs() const;
     bool CanServeArchiveProofs() const;
+    /** Publicly guaranteed active-chain proof range, if at least one proof is available. */
+    std::optional<UtreexoProofRange> GetProofRange() const;
     const std::optional<kernel::utreexo::Checkpoint>& GetCheckpoint() const { return m_checkpoint; }
     std::optional<uint256> GetCurrentBlockHash() const;
     std::optional<UtreexoState> GetCurrentState() const;

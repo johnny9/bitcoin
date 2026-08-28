@@ -421,7 +421,7 @@ experimental builds and use a distinct database directory and format marker. The
 backend remains unchanged until a candidate passes all four gates and the mainnet confirmation
 gate.
 
-## AssumeUtreexo state export
+## AssumeUtreexo consumer import
 
 An AssumeUtreexo state for a compact consumer is a small Stump manifest, not a copy of the
 full proof-producing Forest. It contains the state needed to begin validation after a named
@@ -442,18 +442,9 @@ must pin the manifest digest, obtain it from a trusted publisher, or compare ind
 sources. It must also download and validate the proof-of-work header chain and confirm that the
 snapshot block belongs to its selected best chain.
 
-### Core producer interface
-
-The proposed RPC interface is:
-
-- `getutreexoassumestate [blockhash_or_height]` to return the canonical manifest; and
-- `dumputreexoassumestate path [blockhash_or_height]` to write it atomically.
-
-Export is permitted only when the checkpoint is verified, the index is synchronized and not
-recording, and the selected block belongs to the active chain. Bridge mode should default to a
-recent confirmed block, such as tip minus six, and reject a state whose following proofs are
-already outside its 288-block retention window. Archive mode may export any height for which it
-can serve the complete following proof history.
+Core now implements `getutreexoassumestate` and `dumputreexoassumestate` with active-chain,
+checkpoint, synchronization, Stump-shape, checksum, and proof-retention gates. The remaining work
+is importing that manifest into a compact proof-consuming implementation.
 
 ### Floresta consumer interface
 

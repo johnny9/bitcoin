@@ -196,6 +196,15 @@ class UtreexoP2PTest(BitcoinTestFramework):
         assert info["forest"]["leaf_cache_capacity"] > 0
         assert_equal(info["serving"], True)
 
+        self.log.info("Export an archive AssumeUtreexo state from genesis")
+        assume_state = node.getutreexoassumestate(0)
+        assert_equal(assume_state["height"], 0)
+        assert_equal(assume_state["blockhash"], node.getblockhash(0))
+        assert_equal(assume_state["proofs"]["mode"], "archive")
+        assert_equal(assume_state["proofs"]["retention"], 0)
+        assert_equal(assume_state["proofs"]["first_height"], 0)
+        assert_equal(assume_state["proofs"]["last_height"], node.getblockcount())
+
         self.log.info("Advertise the service bits and serve the exact full proof over P2P")
         peer = node.add_p2p_connection(
             P2PInterface(), services=P2P_SERVICES | NODE_UTREEXO)
@@ -231,7 +240,9 @@ class UtreexoP2PTest(BitcoinTestFramework):
         peer.wait_until(
             lambda: "tx" in peer.last_message
             and peer.last_message["tx"].tx.txid_hex == transaction["txid"],
-            timeout=15,
+            # Transaction inventory is deliberately trickled; leave enough
+            # margin for the maximum relay delay before requesting the tx.
+            timeout=30,
         )
         rpc_tx_proof = node.getutreexotxproof(transaction["hex"])
         announcement = peer.last_message["inv"].inv

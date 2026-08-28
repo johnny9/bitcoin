@@ -3,12 +3,15 @@
 // file COPYING or https://opensource.org/license/mit-license.php.
 
 #include <chain.h>
+#include <common/args.h>
+#include <dbwrapper.h>
 #include <index/utreexoindex.h>
 #include <interfaces/chain.h>
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/stump.h>
 #include <primitives/block.h>
 #include <script/script.h>
+#include <serialize.h>
 #include <sync.h>
 #include <test/util/setup_common.h>
 #include <util/byte_units.h>
@@ -16,11 +19,91 @@
 #include <validation.h>
 
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
 
+namespace {
+
+struct TestStumpRecord {
+    uint64_t num_leaves{0};
+    std::vector<kernel::utreexo::Hash> roots;
+
+    SERIALIZE_METHODS(TestStumpRecord, obj) { READWRITE(obj.num_leaves, obj.roots); }
+};
+
+struct TestCheckpointFailureRecord {
+    std::string reason;
+    int height{0};
+    uint256 block_hash;
+    TestStumpRecord state;
+
+    SERIALIZE_METHODS(TestCheckpointFailureRecord, obj)
+    {
+        READWRITE(obj.reason, obj.height, obj.block_hash, obj.state);
+    }
+};
+
+} // namespace
+
 BOOST_AUTO_TEST_SUITE(utreexoindex_tests)
+
+BOOST_FIXTURE_TEST_CASE(incompatible_history_and_checkpoint_failure_fail_fast, TestChain100Setup)
+{
+    const fs::path index_path{gArgs.GetDataDirNet() / "indexes" / "utreexo"};
+    const auto build_index = [&](bool wipe) {
+        auto index{std::make_unique<UtreexoIndex>(
+            interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+            /*f_memory=*/false, wipe, UtreexoMode::ROOTS)};
+        BOOST_REQUIRE(index->Init());
+        index->Sync();
+        Assert(m_node.chainman)->ActiveChainstate().ForceFlushStateToDisk();
+        m_node.chain->context()->validation_signals->SyncWithValidationInterfaceQueue();
+        index->Stop();
+    };
+
+    build_index(/*wipe=*/true);
+    {
+        CDBWrapper db{DBParams{
+            .path = index_path / "db",
+            .cache_bytes = 1_MiB,
+            .obfuscate = false,
+            .bloom_filter = false,
+        }};
+        db.Write(uint8_t{'V'}, uint32_t{2}, /*fSync=*/true);
+    }
+    {
+        UtreexoIndex incompatible{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                                  /*f_memory=*/false, /*f_wipe=*/false, UtreexoMode::ROOTS};
+        BOOST_CHECK(!incompatible.Init());
+    }
+
+    build_index(/*wipe=*/true);
+    {
+        CDBWrapper db{DBParams{
+            .path = index_path / "db",
+            .cache_bytes = 1_MiB,
+            .obfuscate = false,
+            .bloom_filter = false,
+        }};
+        db.Write(uint8_t{'F'}, TestCheckpointFailureRecord{
+            .reason = "test checkpoint mismatch",
+            .height = 50,
+            .block_hash = uint256::ONE,
+            .state = {},
+        }, /*fSync=*/true);
+    }
+    {
+        UtreexoIndex failed{interfaces::MakeChain(m_node), 1_MiB, ChainType::REGTEST,
+                            /*f_memory=*/false, /*f_wipe=*/false, UtreexoMode::ROOTS};
+        BOOST_CHECK(!failed.Init());
+    }
+
+    // Only an explicit Utreexo wipe clears either fail-fast condition.
+    build_index(/*wipe=*/true);
+}
 
 BOOST_FIXTURE_TEST_CASE(initial_sync_and_restart, TestChain100Setup)
 {

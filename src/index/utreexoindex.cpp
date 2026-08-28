@@ -24,6 +24,7 @@
 #include <uint256.h>
 #include <util/fs.h>
 #include <util/log.h>
+#include <util/strencodings.h>
 #include <util/time.h>
 #include <txmempool.h>
 
@@ -40,6 +41,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -51,7 +53,9 @@ constexpr uint8_t DB_DELTA{'D'};
 constexpr uint8_t DB_PROOF{'P'};
 constexpr uint8_t DB_ARCHIVE_CURSOR{'A'};
 constexpr uint8_t DB_ARCHIVE_PROOF{'R'};
-constexpr uint32_t INDEX_FORMAT{2};
+constexpr uint8_t DB_CHECKPOINT_FAILURE{'F'};
+// Version 3 invalidates histories built with the former BIP30 leaf exclusion.
+constexpr uint32_t INDEX_FORMAT{3};
 // Keep a second public retention window so every advertised proof remains
 // available across any reorg Core guarantees to retain block data for.
 constexpr size_t PROOF_STORAGE_WINDOW{UTREEXO_PROOF_RETENTION * 2};
@@ -98,6 +102,18 @@ struct CurrentRecord {
     StumpRecord state;
 
     SERIALIZE_METHODS(CurrentRecord, obj) { READWRITE(obj.block_hash, obj.height, obj.state); }
+};
+
+struct CheckpointFailureRecord {
+    std::string reason;
+    int height{0};
+    uint256 block_hash;
+    StumpRecord state;
+
+    SERIALIZE_METHODS(CheckpointFailureRecord, obj)
+    {
+        READWRITE(obj.reason, obj.height, obj.block_hash, obj.state);
+    }
 };
 
 struct LeafRecord {
@@ -151,6 +167,22 @@ UtreexoState ToState(const StumpRecord& record)
 bool Matches(const kernel::utreexo::Stump& stump, const StumpRecord& record)
 {
     return stump.num_leaves == record.num_leaves && stump.roots == record.roots;
+}
+
+void LogCheckpointStateMismatch(std::string_view name, int height,
+                                const kernel::utreexo::Stump& expected,
+                                const StumpRecord& actual)
+{
+    LogError("%s compatibility checkpoint state mismatch at height %d: "
+             "expected_num_leaves=%u actual_num_leaves=%u expected_roots=%u actual_roots=%u",
+             name, height, expected.num_leaves, actual.num_leaves, expected.roots.size(),
+             actual.roots.size());
+    const size_t roots{std::max(expected.roots.size(), actual.roots.size())};
+    for (size_t index{0}; index < roots; ++index) {
+        LogError("%s compatibility checkpoint root[%u]: expected=%s actual=%s", name, index,
+                 index < expected.roots.size() ? HexStr(expected.roots[index]) : "<missing>",
+                 index < actual.roots.size() ? HexStr(actual.roots[index]) : "<missing>");
+    }
 }
 
 kernel::utreexo::Stump ToStump(const StumpRecord& record)
@@ -264,8 +296,11 @@ bool UtreexoIndex::ValidateCheckpoint(const std::optional<interfaces::BlockRef>&
         return false;
     }
     if (checkpoint_hash != m_checkpoint->block_hash) {
-        LogError("%s compatibility checkpoint block mismatch at height %d", GetName(),
-                 m_checkpoint->height);
+        LogError("%s compatibility checkpoint block mismatch at height %d: expected=%s actual=%s",
+                 GetName(), m_checkpoint->height, m_checkpoint->block_hash.ToString(),
+                 checkpoint_hash.ToString());
+        LatchCheckpointFailure("checkpoint block mismatch", m_checkpoint->height,
+                               checkpoint_hash, UtreexoState{});
         return false;
     }
 
@@ -277,12 +312,26 @@ bool UtreexoIndex::ValidateCheckpoint(const std::optional<interfaces::BlockRef>&
         return false;
     }
     if (!Matches(m_checkpoint->stump, record.state)) {
-        LogError("%s compatibility checkpoint roots differ at height %d", GetName(),
-                 m_checkpoint->height);
+        LogCheckpointStateMismatch(GetName(), m_checkpoint->height, m_checkpoint->stump,
+                                   record.state);
+        LatchCheckpointFailure("checkpoint state mismatch", m_checkpoint->height,
+                               checkpoint_hash, ToState(record.state));
         return false;
     }
     m_checkpoint_verified = true;
     return true;
+}
+
+void UtreexoIndex::LatchCheckpointFailure(
+    std::string reason, int height, const uint256& block_hash, const UtreexoState& state)
+{
+    const CheckpointFailureRecord failure{
+        .reason = std::move(reason),
+        .height = height,
+        .block_hash = block_hash,
+        .state = StumpRecord{.num_leaves = state.num_leaves, .roots = state.roots},
+    };
+    m_db->Write(DB_CHECKPOINT_FAILURE, failure, /*fSync=*/true);
 }
 
 bool UtreexoIndex::ReconcileForest(const std::optional<interfaces::BlockRef>& block)
@@ -573,6 +622,21 @@ bool UtreexoIndex::CustomInit(const std::optional<interfaces::BlockRef>& block)
         LogError("Unsupported or missing %s database format; rebuild the index", GetName());
         return false;
     }
+    if (m_db->Exists(DB_CHECKPOINT_FAILURE)) {
+        CheckpointFailureRecord failure;
+        if (!m_db->Read(DB_CHECKPOINT_FAILURE, failure)) {
+            LogError("Cannot read %s checkpoint failure latch; rebuild the index", GetName());
+            return false;
+        }
+        LogError("%s previously failed its compatibility checkpoint at height %d (%s): %s; "
+                 "restart with -reindex-utreexo after correcting the incompatibility",
+                 GetName(), failure.height, failure.block_hash.ToString(), failure.reason);
+        if (m_checkpoint && failure.height == m_checkpoint->height) {
+            LogCheckpointStateMismatch(GetName(), failure.height, m_checkpoint->stump,
+                                       failure.state);
+        }
+        return false;
+    }
 
     if (IsArchive()) {
         FlatFilePos committed_pos{0, 0};
@@ -653,8 +717,11 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
 
     if (m_checkpoint && block.height == m_checkpoint->height &&
         block.hash != m_checkpoint->block_hash) {
-        LogError("%s compatibility checkpoint block mismatch at height %d", GetName(),
-                 block.height);
+        LogError("%s compatibility checkpoint block mismatch at height %d: expected=%s actual=%s",
+                 GetName(), block.height, m_checkpoint->block_hash.ToString(),
+                 block.hash.ToString());
+        LatchCheckpointFailure("checkpoint block mismatch", block.height, block.hash,
+                               UtreexoState{});
         return false;
     }
 
@@ -743,8 +810,10 @@ bool UtreexoIndex::CustomAppend(const interfaces::BlockInfo& block)
         if (block.height == m_checkpoint->height) {
             if (block.hash != m_checkpoint->block_hash ||
                 !Matches(m_checkpoint->stump, entry.state)) {
-                LogError("%s compatibility checkpoint mismatch at height %d", GetName(),
-                         block.height);
+                LogCheckpointStateMismatch(GetName(), block.height, m_checkpoint->stump,
+                                           entry.state);
+                LatchCheckpointFailure("checkpoint state mismatch", block.height, block.hash,
+                                       ToState(entry.state));
                 return false;
             }
             m_checkpoint_verified = true;
@@ -1033,6 +1102,24 @@ bool UtreexoIndex::CanServeArchiveProofs() const
     return m_forest->GetHeight() >= 0 &&
         m_db->Read(ArchiveProofKey(m_forest->GetBlockHash()), position) &&
         position.height == m_forest->GetHeight();
+}
+
+std::optional<UtreexoProofRange> UtreexoIndex::GetProofRange() const
+{
+    LOCK(m_mutex);
+    if (!IsBridge() || !m_checkpoint_verified || m_forest->IsRecording() ||
+        m_forest->GetHeight() < 0) {
+        return std::nullopt;
+    }
+
+    const int last_height{m_forest->GetHeight()};
+    int first_height{0};
+    if (!IsArchive()) {
+        first_height = std::max(0, last_height - static_cast<int>(UTREEXO_PROOF_RETENTION) + 1);
+        if (m_checkpoint) first_height = std::max(first_height, m_checkpoint->height + 1);
+    }
+    if (first_height > last_height) return std::nullopt;
+    return UtreexoProofRange{.first_height = first_height, .last_height = last_height};
 }
 
 std::optional<uint256> UtreexoIndex::GetCurrentBlockHash() const

@@ -4,9 +4,13 @@
 
 #include <rpc/register.h>
 
+#include <arith_uint256.h>
 #include <chain.h>
+#include <clientversion.h>
+#include <common/args.h>
 #include <core_io.h>
 #include <index/utreexoindex.h>
+#include <kernel/utreexo/assume.h>
 #include <kernel/utreexo/hash.h>
 #include <kernel/utreexo/leaf.h>
 #include <kernel/utreexo/proof.h>
@@ -20,10 +24,14 @@
 #include <sync.h>
 #include <uint256.h>
 #include <univalue.h>
+#include <util/chaintype.h>
+#include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <util/strencodings.h>
 #include <validation.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -84,6 +92,62 @@ const CBlockIndex& ParseActiveBlock(const UniValue& value, const node::NodeConte
     return *block;
 }
 
+struct AssumeStateSnapshot {
+    ChainType network;
+    uint256 genesis_hash;
+    uint256 tip_hash;
+    int tip_height;
+    uint256 block_hash;
+    int block_height;
+    uint256 chainwork;
+};
+
+AssumeStateSnapshot ParseAssumeStateSnapshot(
+    const UniValue& value, const node::NodeContext& node, const UtreexoIndex& index)
+{
+    ChainstateManager& chainman{EnsureChainman(node)};
+    LOCK(cs_main);
+    const CChain& chain{chainman.ActiveChain()};
+    const CBlockIndex* tip{chain.Tip()};
+    if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "Active chain has no tip");
+
+    const CBlockIndex* block{nullptr};
+    if (value.isNull()) {
+        int height{std::max(0, tip->nHeight - 6)};
+        if (const auto& checkpoint{index.GetCheckpoint()}) {
+            height = std::max(height, checkpoint->height);
+        }
+        if (height > tip->nHeight) {
+            throw JSONRPCError(RPC_MISC_ERROR,
+                               "Utreexo compatibility checkpoint has not been reached");
+        }
+        block = chain[height];
+    } else if (value.isNum()) {
+        const int height{value.getInt<int>()};
+        if (height < 0 || height > chain.Height()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Block height is outside the active chain");
+        }
+        block = chain[height];
+    } else {
+        block = chainman.m_blockman.LookupBlockIndex(ParseHashV(value, "blockhash_or_height"));
+        if (!block) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+        if (!chain.Contains(*block)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Block is not in the active chain");
+        }
+    }
+    assert(block);
+    assert(chain.Genesis());
+    return AssumeStateSnapshot{
+        .network = chainman.GetParams().GetChainType(),
+        .genesis_hash = chain.Genesis()->GetBlockHash(),
+        .tip_hash = tip->GetBlockHash(),
+        .tip_height = tip->nHeight,
+        .block_hash = block->GetBlockHash(),
+        .block_height = block->nHeight,
+        .chainwork = ArithToUint256(block->nChainWork),
+    };
+}
+
 UniValue HashesToJSON(std::span<const kernel::utreexo::Hash> hashes)
 {
     UniValue result(UniValue::VARR);
@@ -113,6 +177,102 @@ UniValue StateToJSON(const UtreexoState& state)
         .roots = state.roots,
     }.StateDigest()};
     if (digest) result.pushKV("digest", HexStr(*digest));
+    return result;
+}
+
+UniValue CreateAssumeStateManifest(const JSONRPCRequest& request, const UniValue& block_value)
+{
+    UtreexoIndex& index{EnsureSyncedBridge()};
+    const node::NodeContext& node{EnsureAnyNodeContext(request.context)};
+    const AssumeStateSnapshot snapshot{ParseAssumeStateSnapshot(block_value, node, index)};
+
+    const std::optional<uint256> indexed_tip{index.GetCurrentBlockHash()};
+    const std::optional<UtreexoProofRange> proof_range{index.GetProofRange()};
+    if (!indexed_tip || *indexed_tip != snapshot.tip_hash ||
+        (proof_range && proof_range->last_height != snapshot.tip_height)) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+                           "Utreexo index changed or is not synchronized; retry the export");
+    }
+    if ((!proof_range && snapshot.block_height != snapshot.tip_height) ||
+        (proof_range && snapshot.block_height + 1 < proof_range->first_height)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                           "Selected state is older than the guaranteed proof-retention window");
+    }
+
+    const CBlockIndex* block_index{nullptr};
+    {
+        ChainstateManager& chainman{EnsureChainman(node)};
+        LOCK(cs_main);
+        const CChain& chain{chainman.ActiveChain()};
+        if (!chain.Tip() || chain.Tip()->GetBlockHash() != snapshot.tip_hash ||
+            snapshot.block_height > chain.Height() ||
+            chain[snapshot.block_height]->GetBlockHash() != snapshot.block_hash) {
+            throw JSONRPCError(RPC_MISC_ERROR, "Active chain changed; retry the export");
+        }
+        block_index = chain[snapshot.block_height];
+    }
+    assert(block_index);
+    const std::optional<UtreexoState> state{index.LookUpState(*block_index)};
+    if (!state) throw JSONRPCError(RPC_MISC_ERROR, "Selected Utreexo state is unavailable");
+
+    // The index lookup is intentionally performed without cs_main. Recheck the
+    // chain afterwards so the manifest has a clear active-chain linearization
+    // point and can never identify an already-orphaned state as active.
+    {
+        ChainstateManager& chainman{EnsureChainman(node)};
+        LOCK(cs_main);
+        const CChain& chain{chainman.ActiveChain()};
+        if (!chain.Tip() || chain.Tip()->GetBlockHash() != snapshot.tip_hash ||
+            snapshot.block_height > chain.Height() ||
+            chain[snapshot.block_height]->GetBlockHash() != snapshot.block_hash) {
+            throw JSONRPCError(RPC_MISC_ERROR, "Active chain changed; retry the export");
+        }
+    }
+
+    const kernel::utreexo::AssumeState assume_state{
+        .network = snapshot.network,
+        .genesis_block_hash = snapshot.genesis_hash,
+        .profile = std::string{kernel::utreexo::COMPATIBILITY_PROFILE},
+        .height = snapshot.block_height,
+        .block_hash = snapshot.block_hash,
+        .chainwork = snapshot.chainwork,
+        .stump = kernel::utreexo::Stump{
+            .num_leaves = state->num_leaves,
+            .roots = state->roots,
+        },
+    };
+    const auto state_id{assume_state.StateId()};
+    if (!state_id) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+                           std::string{kernel::utreexo::AssumeStateErrorString(state_id.error())});
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("format", kernel::utreexo::ASSUME_STATE_FORMAT);
+    result.pushKV("version", kernel::utreexo::ASSUME_STATE_VERSION);
+    result.pushKV("network", ChainTypeToString(snapshot.network));
+    result.pushKV("genesis_blockhash", snapshot.genesis_hash.GetHex());
+    result.pushKV("compatibility_profile", kernel::utreexo::COMPATIBILITY_PROFILE);
+    result.pushKV("height", snapshot.block_height);
+    result.pushKV("blockhash", snapshot.block_hash.GetHex());
+    result.pushKV("chainwork", snapshot.chainwork.GetHex());
+    result.pushKV("state", StateToJSON(*state));
+    result.pushKV("state_id", HexStr(*state_id));
+
+    UniValue proofs(UniValue::VOBJ);
+    proofs.pushKV("mode", index.IsArchive() ? "archive" : "bridge");
+    proofs.pushKV("retention", index.IsArchive() ? 0 : UTREEXO_PROOF_RETENTION);
+    if (proof_range) {
+        proofs.pushKV("first_height", proof_range->first_height);
+        proofs.pushKV("last_height", proof_range->last_height);
+    }
+    result.pushKV("proofs", std::move(proofs));
+
+    UniValue producer(UniValue::VOBJ);
+    producer.pushKV("name", CLIENT_NAME);
+    producer.pushKV("version", FormatFullVersion());
+    result.pushKV("producer", std::move(producer));
+    result.pushKV("assumed", true);
     return result;
 }
 
@@ -214,6 +374,109 @@ RPCResult LeafResult(std::string key, std::string description, bool optional = f
         {RPCResult::Type::STR_HEX, "script_pub_key", "Full committed script pubkey"},
         {RPCResult::Type::STR_HEX, "leaf_hash", "Tagged leaf hash in serialization order"},
     }};
+}
+
+RPCResult AssumeStateResult()
+{
+    return RPCResult{RPCResult::Type::OBJ, "", "Canonical AssumeUtreexo manifest", {
+        {RPCResult::Type::STR, "format", "Manifest format name"},
+        {RPCResult::Type::NUM, "version", "Manifest format version"},
+        {RPCResult::Type::STR, "network", "Bitcoin network name"},
+        {RPCResult::Type::STR_HEX, "genesis_blockhash", "Selected network genesis block"},
+        {RPCResult::Type::STR, "compatibility_profile", "Leaf and proof compatibility profile"},
+        {RPCResult::Type::NUM, "height", "Assumed active-chain block height"},
+        {RPCResult::Type::STR_HEX, "blockhash", "Assumed active-chain block hash"},
+        {RPCResult::Type::STR_HEX, "chainwork", "Cumulative proof of work through the assumed block"},
+        StateResult("state", "Utreexo Stump after the assumed block"),
+        {RPCResult::Type::STR_HEX, "state_id", "Tagged digest of all trust-critical manifest fields"},
+        {RPCResult::Type::OBJ, "proofs", "Proof history available from this producer", {
+            {RPCResult::Type::STR, "mode", "Bridge or archive"},
+            {RPCResult::Type::NUM, "retention", "Guaranteed bridge proof retention, or zero for archive"},
+            {RPCResult::Type::NUM, "first_height", /*optional=*/true, "First currently available proof"},
+            {RPCResult::Type::NUM, "last_height", /*optional=*/true, "Last currently available proof"},
+        }},
+        {RPCResult::Type::OBJ, "producer", "Informational producer build metadata", {
+            {RPCResult::Type::STR, "name", "Producer implementation"},
+            {RPCResult::Type::STR, "version", "Producer build version"},
+        }},
+        {RPCResult::Type::BOOL, "assumed", "Always true; the consumer must explicitly trust state_id"},
+    }};
+}
+
+RPCMethod getutreexoassumestate()
+{
+    return RPCMethod{
+        "getutreexoassumestate",
+        "Return a canonical AssumeUtreexo Stump manifest for a compact proof-consuming node.\n"
+        "The default snapshot is the active tip minus six blocks. The state_id must be obtained\n"
+        "from a trusted source; it is a corruption and identity check, not a trust mechanism.\n",
+        {
+            {"blockhash_or_height", RPCArg::Type::STR, RPCArg::Optional::OMITTED,
+             "Active-chain block hash or height; defaults to tip minus six.",
+             RPCArgOptions{.skip_type_check = true}},
+        },
+        AssumeStateResult(),
+        RPCExamples{HelpExampleCli("getutreexoassumestate", "")},
+        [](const RPCMethod&, const JSONRPCRequest& request) -> UniValue {
+            return CreateAssumeStateManifest(request, request.params[0]);
+        },
+    };
+}
+
+RPCMethod dumputreexoassumestate()
+{
+    return RPCMethod{
+        "dumputreexoassumestate",
+        "Atomically write a canonical AssumeUtreexo manifest as JSON.\n"
+        "Relative paths are resolved inside the network data directory and existing files are\n"
+        "never overwritten.\n",
+        {
+            {"path", RPCArg::Type::STR, RPCArg::Optional::NO, "Output file path."},
+            {"blockhash_or_height", RPCArg::Type::STR, RPCArg::Optional::OMITTED,
+             "Active-chain block hash or height; defaults to tip minus six.",
+             RPCArgOptions{.skip_type_check = true}},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "Export result", {
+            {RPCResult::Type::STR, "path", "Written manifest path"},
+            {RPCResult::Type::STR_HEX, "state_id", "Exported trusted-state identifier"},
+        }},
+        RPCExamples{HelpExampleCli("dumputreexoassumestate", "utreexo-state.json")},
+        [](const RPCMethod&, const JSONRPCRequest& request) -> UniValue {
+            UniValue manifest{CreateAssumeStateManifest(request, request.params[1])};
+            const ArgsManager& args{EnsureAnyArgsman(request.context)};
+            const fs::path path{fsbridge::AbsPathJoin(
+                args.GetDataDirNet(), fs::u8path(request.params[0].get_str()))};
+            const fs::path temporary{path + ".incomplete"};
+            if (fs::exists(path) || fs::exists(temporary)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                   "Output or incomplete file already exists: " + path.utf8string());
+            }
+
+            const std::string contents{manifest.write(2) + "\n"};
+            FILE* file{fsbridge::fopen(temporary, "wb")};
+            if (!file) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                   "Could not open output file: " + temporary.utf8string());
+            }
+            const bool written{std::fwrite(contents.data(), 1, contents.size(), file) == contents.size()};
+            const bool committed{written && FileCommit(file)};
+            const bool closed{std::fclose(file) == 0};
+            if (!committed || !closed) {
+                std::error_code error;
+                fs::remove(temporary, error);
+                throw JSONRPCError(RPC_MISC_ERROR, "Could not write AssumeUtreexo manifest");
+            }
+            if (!RenameOver(temporary, path)) {
+                throw JSONRPCError(RPC_MISC_ERROR,
+                                   "Could not publish AssumeUtreexo manifest: " + path.utf8string());
+            }
+
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("path", path.utf8string());
+            result.pushKV("state_id", manifest["state_id"].get_str());
+            return result;
+        },
+    };
 }
 
 RPCMethod getutreexoinfo()
@@ -732,6 +995,8 @@ void RegisterUtreexoRPCCommands(CRPCTable& table)
 {
     static const CRPCCommand commands[]{
         {"utreexo", &getutreexoinfo},
+        {"utreexo", &getutreexoassumestate},
+        {"utreexo", &dumputreexoassumestate},
         {"utreexo", &getutreexoroots},
         {"utreexo", &getutreexoproof},
         {"utreexo", &getutreexotxproof},
