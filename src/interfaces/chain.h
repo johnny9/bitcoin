@@ -8,6 +8,7 @@
 #include <blockfilter.h>
 #include <common/settings.h>
 #include <consensus/amount.h>
+#include <interfaces/types.h>
 #include <kernel/chain.h> // IWYU pragma: export
 #include <primitives/transaction.h>
 #include <util/expected.h>
@@ -44,6 +45,48 @@ enum class TxBroadcast : uint8_t;
 
 namespace interfaces {
 class Handler;
+
+//! Result of matching a bounded range of compact block filters.
+struct BlockFilterMatchBatch {
+    //! Highest height scanned in this batch (-1 if empty).
+    int last_height{-1};
+    //! Blocks in the scanned range whose compact filter matched.
+    std::vector<BlockRef> matches;
+};
+
+//! Stateful session for matching compact block filters over bounded ranges
+//! without resending the script set on every chunk.
+class BlockFilterMatcher
+{
+public:
+    virtual ~BlockFilterMatcher() = default;
+
+    //! Scan up to max_blocks starting at start_height along the active chain
+    //! anchored at stop_hash. Fails explicitly if stop_hash is no longer on
+    //! the active chain or any filter in the range cannot be read.
+    virtual util::Expected<BlockFilterMatchBatch, std::string> matchRange(
+        int start_height, const uint256& stop_hash, int max_blocks) = 0;
+};
+
+//! Error codes returned by Chain::fetchHistoricalBlock.
+enum class BlockFetchError {
+    NotFoundOnActiveChain,
+    NoArchivalPeers,
+    TimedOut,
+    Cancelled,
+    PausedForSync,
+    Failed,
+};
+
+using FetchBlockCallback = std::function<void(util::Expected<std::shared_ptr<const CBlock>, BlockFetchError>)>;
+
+//! Handle for cancelling an in-flight historical block fetch.
+class BlockFetchHandle
+{
+public:
+    virtual ~BlockFetchHandle() = default;
+    virtual void cancel() = 0;
+};
 
 //! Helper for findBlock to selectively return pieces of block data. If block is
 //! found, data will be returned by setting specified output variables. If block
@@ -141,6 +184,21 @@ public:
     //! Returns whether any of the elements match the block via a BIP 157 block filter
     //! or std::nullopt if the block filter for this block couldn't be found.
     virtual std::optional<bool> blockFilterMatchesAny(BlockFilterType filter_type, const uint256& block_hash, const GCSFilter::ElementSet& filter_set) = 0;
+
+    //! Return the synced height of a block filter index when enabled, synced,
+    //! and backed by a validated chainstate; otherwise std::nullopt.
+    virtual std::optional<int> getBlockFilterIndexSyncedHeight(BlockFilterType filter_type) = 0;
+
+    //! Create a stateful compact-filter matcher holding the caller's script set.
+    //! Returns nullptr if the requested filter index is unavailable.
+    virtual std::unique_ptr<BlockFilterMatcher> createBlockFilterMatcher(
+        BlockFilterType filter_type, GCSFilter::ElementSet filter_set) = 0;
+
+    //! Request a historical active-chain block. Delivers the block from disk if
+    //! available, or fetches it from connected archival peers. The returned
+    //! handle can be cancelled at any time; on_done is invoked at most once.
+    virtual std::unique_ptr<BlockFetchHandle> fetchHistoricalBlock(
+        const uint256& hash, FetchBlockCallback on_done) = 0;
 
     //! Return whether node has the block and optionally return block metadata
     //! or contents.
@@ -390,6 +448,10 @@ public:
     //! returns true even after the snapshot is validated, until the next node
     //! restart.
     virtual bool hasAssumedValidChain() = 0;
+
+    //! Return whether the active chainstate is fully validated (i.e. not an
+    //! unvalidated AssumeUTXO snapshot chainstate).
+    virtual bool isActiveChainValidated() = 0;
 
     //! Get internal node context. Useful for testing, but not
     //! accessible across processes.

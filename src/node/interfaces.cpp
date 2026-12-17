@@ -55,6 +55,7 @@
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
+#include <scheduler.h>
 #include <sync.h>
 #include <txmempool.h>
 #include <uint256.h>
@@ -593,6 +594,232 @@ public:
         if (index == nullptr || !block_filter_index->LookupFilter(index, filter)) return std::nullopt;
         return filter.GetFilter().MatchAny(filter_set);
     }
+    std::optional<int> getBlockFilterIndexSyncedHeight(BlockFilterType filter_type) override
+    {
+        const BlockFilterIndex* block_filter_index{GetBlockFilterIndex(filter_type)};
+        if (!block_filter_index) return std::nullopt;
+        const auto summary{block_filter_index->GetSummary()};
+        if (!summary.synced) return std::nullopt;
+        LOCK(::cs_main);
+        if (chainman().ActiveChainstate().m_assumeutxo != Assumeutxo::VALIDATED) return std::nullopt;
+        const CBlockIndex* indexed{chainman().m_blockman.LookupBlockIndex(summary.best_block_hash)};
+        if (!indexed || !chainman().ActiveChain().Contains(indexed)) return std::nullopt;
+        return indexed->nHeight;
+    }
+    std::unique_ptr<BlockFilterMatcher> createBlockFilterMatcher(
+        BlockFilterType filter_type, GCSFilter::ElementSet filter_set) override
+    {
+        BlockFilterIndex* block_filter_index{GetBlockFilterIndex(filter_type)};
+        if (!block_filter_index) return nullptr;
+
+        class MatcherImpl final : public BlockFilterMatcher
+        {
+        public:
+            MatcherImpl(ChainstateManager& chainman, BlockFilterIndex& index, BlockFilterType filter_type, GCSFilter::ElementSet filter_set)
+                : m_chainman{chainman}, m_index{index}, m_filter_type{filter_type}, m_filter_set{std::move(filter_set)}
+            {
+            }
+
+            util::Expected<BlockFilterMatchBatch, std::string> matchRange(
+                int start_height, const uint256& stop_hash, int max_blocks) override
+            {
+                if (start_height < 0 || max_blocks <= 0) {
+                    return util::Unexpected<std::string>{"Invalid block filter match range."};
+                }
+                const CBlockIndex* range_stop{nullptr};
+                int end_height{-1};
+                {
+                    LOCK(::cs_main);
+                    if (m_chainman.ActiveChainstate().m_assumeutxo != Assumeutxo::VALIDATED) {
+                        return util::Unexpected<std::string>{"Active chain is not fully validated."};
+                    }
+                    const CBlockIndex* anchor{m_chainman.m_blockman.LookupBlockIndex(stop_hash)};
+                    if (!anchor || !m_chainman.ActiveChain().Contains(anchor)) {
+                        return util::Unexpected<std::string>{"The blockchain changed during recovery. Retry wallet history recovery."};
+                    }
+                    if (start_height > anchor->nHeight) {
+                        return BlockFilterMatchBatch{.last_height = start_height - 1, .matches = {}};
+                    }
+                    end_height = static_cast<int>(std::min<int64_t>(anchor->nHeight, int64_t{start_height} + max_blocks - 1));
+                    range_stop = anchor->GetAncestor(end_height);
+                    if (!range_stop) {
+                        return util::Unexpected<std::string>{"The blockchain changed during recovery. Retry wallet history recovery."};
+                    }
+                    const auto summary{m_index.GetSummary()};
+                    const CBlockIndex* indexed{m_chainman.m_blockman.LookupBlockIndex(summary.best_block_hash)};
+                    if (!summary.synced || !indexed || indexed->GetAncestor(end_height) != range_stop) {
+                        return util::Unexpected<std::string>{"Compact block filters are not synced to the requested height."};
+                    }
+                }
+
+                std::vector<BlockFilter> filters;
+                const size_t expected{static_cast<size_t>(end_height - start_height + 1)};
+                if (!m_index.LookupFilterRange(start_height, range_stop, filters) || filters.size() != expected) {
+                    return util::Unexpected<std::string>{"Compact block filters could not be read. Wallet history recovery is incomplete."};
+                }
+
+                BlockFilterMatchBatch batch;
+                batch.last_height = end_height;
+                for (size_t offset{0}; offset < filters.size(); ++offset) {
+                    const auto& filter{filters[offset]};
+                    if (filter.GetFilterType() != m_filter_type) {
+                        return util::Unexpected<std::string>{"Unexpected block filter type during wallet history recovery."};
+                    }
+                    if (filter.GetFilter().MatchAny(m_filter_set)) {
+                        batch.matches.push_back(BlockRef{filter.GetBlockHash(), start_height + static_cast<int>(offset)});
+                    }
+                }
+                return batch;
+            }
+
+        private:
+            ChainstateManager& m_chainman;
+            BlockFilterIndex& m_index;
+            BlockFilterType m_filter_type;
+            GCSFilter::ElementSet m_filter_set;
+        };
+
+        return std::make_unique<MatcherImpl>(chainman(), *block_filter_index, filter_type, std::move(filter_set));
+    }
+    std::unique_ptr<BlockFetchHandle> fetchHistoricalBlock(
+        const uint256& hash, FetchBlockCallback on_done) override
+    {
+        class NoopHandle final : public BlockFetchHandle
+        {
+        public:
+            void cancel() override {}
+        };
+
+        const CBlockIndex* pindex{nullptr};
+        bool on_disk{false};
+        {
+            LOCK(::cs_main);
+            pindex = chainman().m_blockman.LookupBlockIndex(hash);
+            if (!pindex || !chainman().ActiveChain().Contains(pindex)) {
+                on_done(util::Unexpected<BlockFetchError>{BlockFetchError::NotFoundOnActiveChain});
+                return std::make_unique<NoopHandle>();
+            }
+            on_disk = (pindex->nStatus & BLOCK_HAVE_DATA) != 0;
+        }
+        if (on_disk) {
+            auto block{std::make_shared<CBlock>()};
+            if (chainman().m_blockman.ReadBlock(*block, *pindex)) {
+                on_done(std::shared_ptr<const CBlock>{std::move(block)});
+                return std::make_unique<NoopHandle>();
+            }
+        }
+
+        if (!m_node.connman || !m_node.peerman || !m_node.scheduler) {
+            on_done(util::Unexpected<BlockFetchError>{BlockFetchError::NoArchivalPeers});
+            return std::make_unique<NoopHandle>();
+        }
+
+        // Phase 1a disk-backed MVP using PeerManager::FetchBlock + scheduler polling.
+        struct DiskFetchState : std::enable_shared_from_this<DiskFetchState> {
+            NodeContext& node;
+            uint256 hash;
+            Mutex mutex;
+            bool finished GUARDED_BY(mutex){false};
+            FetchBlockCallback callback GUARDED_BY(mutex);
+            std::vector<NodeId> peers;
+            size_t peer_idx{0};
+            std::chrono::steady_clock::time_point attempt_deadline{};
+            bool requested{false};
+
+            DiskFetchState(NodeContext& n, uint256 h, FetchBlockCallback cb)
+                : node{n}, hash{h}, callback{std::move(cb)} {}
+
+            void finish(util::Expected<std::shared_ptr<const CBlock>, BlockFetchError> res)
+            {
+                FetchBlockCallback cb;
+                {
+                    LOCK(mutex);
+                    if (finished) return;
+                    finished = true;
+                    cb = std::move(callback);
+                }
+                if (cb) cb(std::move(res));
+            }
+
+            void step()
+            {
+                {
+                    LOCK(mutex);
+                    if (finished) return;
+                }
+                if (ShutdownRequested(node)) {
+                    finish(util::Unexpected<BlockFetchError>{BlockFetchError::Cancelled});
+                    return;
+                }
+                const CBlockIndex* idx{nullptr};
+                bool available{false};
+                {
+                    LOCK(::cs_main);
+                    idx = node.chainman->m_blockman.LookupBlockIndex(hash);
+                    if (!idx || !node.chainman->ActiveChain().Contains(idx)) {
+                        finish(util::Unexpected<BlockFetchError>{BlockFetchError::NotFoundOnActiveChain});
+                        return;
+                    }
+                    available = (idx->nStatus & BLOCK_HAVE_DATA) != 0;
+                }
+                if (available) {
+                    auto block{std::make_shared<CBlock>()};
+                    if (node.chainman->m_blockman.ReadBlock(*block, *idx)) {
+                        finish(std::shared_ptr<const CBlock>{std::move(block)});
+                        return;
+                    }
+                }
+                const auto now{std::chrono::steady_clock::now()};
+                if (!requested || now >= attempt_deadline) {
+                    if (peers.empty()) {
+                        std::vector<CNodeStats> stats;
+                        node.connman->GetNodeStats(stats);
+                        for (const auto& s : stats) {
+                            if ((s.nServices & NODE_NETWORK) && (s.nServices & NODE_WITNESS)) {
+                                peers.push_back(s.nodeid);
+                                if (peers.size() >= 4) break;
+                            }
+                        }
+                        if (peers.empty()) {
+                            finish(util::Unexpected<BlockFetchError>{BlockFetchError::NoArchivalPeers});
+                            return;
+                        }
+                    }
+                    requested = false;
+                    while (peer_idx < peers.size()) {
+                        const NodeId peer{peers[peer_idx++]};
+                        if (node.peerman->FetchBlock(peer, *idx)) {
+                            requested = true;
+                            attempt_deadline = now + std::chrono::seconds{15};
+                            break;
+                        }
+                    }
+                    if (!requested) {
+                        finish(util::Unexpected<BlockFetchError>{BlockFetchError::TimedOut});
+                        return;
+                    }
+                }
+                auto self{shared_from_this()};
+                node.scheduler->scheduleFromNow([self] { self->step(); }, std::chrono::milliseconds{50});
+            }
+        };
+
+        class DiskFetchHandle final : public BlockFetchHandle
+        {
+        public:
+            explicit DiskFetchHandle(std::shared_ptr<DiskFetchState> state) : m_state{std::move(state)} {}
+            void cancel() override
+            {
+                if (m_state) m_state->finish(util::Unexpected<BlockFetchError>{BlockFetchError::Cancelled});
+            }
+        private:
+            std::shared_ptr<DiskFetchState> m_state;
+        };
+
+        auto state{std::make_shared<DiskFetchState>(m_node, hash, std::move(on_done))};
+        m_node.scheduler->scheduleFromNow([state] { state->step(); }, std::chrono::milliseconds{0});
+        return std::make_unique<DiskFetchHandle>(std::move(state));
+    }
     bool findBlock(const uint256& hash, const FoundBlock& block) override
     {
         WAIT_LOCK(cs_main, lock);
@@ -863,6 +1090,11 @@ public:
     {
         LOCK(::cs_main);
         return bool{chainman().CurrentChainstate().m_from_snapshot_blockhash};
+    }
+    bool isActiveChainValidated() override
+    {
+        LOCK(::cs_main);
+        return chainman().ActiveChainstate().m_assumeutxo == Assumeutxo::VALIDATED;
     }
 
     NodeContext* context() override { return &m_node; }
