@@ -573,6 +573,7 @@ public:
     PeerManagerImpl(CConnman& connman, AddrMan& addrman,
                     BanMan* banman, ChainstateManager& chainman,
                     CTxMemPool& pool, node::Warnings& warnings, Options opts);
+    ~PeerManagerImpl() override;
 
     /** Overridden from CValidationInterface. */
     void ActiveTipChange(const CBlockIndex& new_tip, bool) override
@@ -582,7 +583,7 @@ public:
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
     void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& state) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override
@@ -590,10 +591,10 @@ public:
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode& node, ServiceFlags our_services) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_tx_download_mutex);
-    void FinalizeNode(const CNode& node) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, !m_tx_download_mutex);
+    void FinalizeNode(const CNode& node) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, !m_tx_download_mutex, !m_historical_fetch_mutex);
     bool HasAllDesirableServiceFlags(ServiceFlags services) const override;
     bool ProcessMessages(CNode& node, std::atomic<bool>& interrupt) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_historical_fetch_mutex);
     bool SendMessages(CNode& node) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
 
@@ -602,6 +603,14 @@ public:
     void CheckForStaleTipAndEvictPeers() override;
     util::Expected<void, std::string> FetchBlock(NodeId peer_id, const CBlockIndex& block_index) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    uint64_t FetchHistoricalBlock(const uint256& hash, HistoricalBlockFetchCallback on_done) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
+    void CancelHistoricalBlockFetch(uint64_t request_id) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
+    void PumpHistoricalBlockFetches() override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
+    HistoricalFetchStats GetHistoricalFetchStats() const override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_historical_fetch_mutex);
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<node::TxOrphanage::OrphanInfo> GetOrphanTransactions() override EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_inv_to_send_mutex);
@@ -622,7 +631,7 @@ public:
 private:
     void ProcessMessage(Peer& peer, CNode& pfrom, const std::string& msg_type, DataStream& vRecv, NodeClock::time_point time_received,
                         const std::atomic<bool>& interruptMsgProc)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_historical_fetch_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
@@ -1191,6 +1200,53 @@ private:
     std::optional<NodeClock::time_point> m_next_inv_bucket_heartbeat GUARDED_BY(m_inv_to_send_mutex);
 
     void ProcessInvBacklog(NodeClock::time_point now, bool backlog_bumped=false) EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_inv_to_send_mutex);
+
+    /** Conservative decoded-memory estimate per in-flight ephemeral historical block. */
+    static constexpr size_t ESTIMATED_DECODED_HISTORICAL_BLOCK_BYTES{8 * 1024 * 1024};
+    /** Maximum number of recently completed/cancelled historical fetches retained to drop duplicate late replies. */
+    static constexpr size_t MAX_RECENTLY_COMPLETED_HISTORICAL{64};
+
+    struct HistoricalBlockFetchEntry {
+        uint256 hash;
+        std::map<uint64_t, HistoricalBlockFetchCallback> waiters;
+        std::optional<NodeId> current_peer;
+        std::set<NodeId> tried_peers;
+        NodeClock::time_point attempt_started{};
+        NodeClock::time_point attempt_deadline{};
+        size_t reserved_bytes{0};
+        uint64_t enqueue_seq{0};
+        bool had_timeout{false};
+    };
+
+    struct RecentlyCompletedHistorical {
+        uint256 hash;
+        std::set<NodeId> tried_peers;
+    };
+
+    // Strict leaf mutex: never acquire cs_main, m_peer_mutex, CConnman locks,
+    // or invoke callbacks while holding m_historical_fetch_mutex.
+    mutable Mutex m_historical_fetch_mutex;
+    uint64_t m_next_historical_fetch_id GUARDED_BY(m_historical_fetch_mutex){1};
+    uint64_t m_historical_enqueue_seq GUARDED_BY(m_historical_fetch_mutex){0};
+    std::map<uint256, HistoricalBlockFetchEntry> m_historical_fetches GUARDED_BY(m_historical_fetch_mutex);
+    std::map<uint64_t, uint256> m_historical_request_to_hash GUARDED_BY(m_historical_fetch_mutex);
+    std::map<NodeId, uint256> m_peer_active_historical_fetch GUARDED_BY(m_historical_fetch_mutex);
+    size_t m_historical_reserved_bytes GUARDED_BY(m_historical_fetch_mutex){0};
+    size_t m_historical_peer_rr GUARDED_BY(m_historical_fetch_mutex){0};
+    std::deque<RecentlyCompletedHistorical> m_recently_completed_historical GUARDED_BY(m_historical_fetch_mutex);
+
+    size_t EffectiveHistoricalFetchMaxBytes() const;
+    size_t HistoricalFetchSlotBytes() const;
+    bool IsHistoricalFetchPausedForSyncLocked() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    std::vector<NodeId> GetEligibleHistoricalFetchPeers() const EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool ReleaseHistoricalEntryLocked(std::map<uint256, HistoricalBlockFetchEntry>::iterator entry_it)
+        EXCLUSIVE_LOCKS_REQUIRED(m_historical_fetch_mutex);
+    bool TryHandleHistoricalBlock(Peer& peer, const std::shared_ptr<const CBlock>& pblock, const uint256& hash)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
+    void OnHistoricalFetchPeerDisconnected(NodeId nodeid)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
+    void OnHistoricalFetchPeerFailed(NodeId nodeid, const uint256& hash)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_historical_fetch_mutex);
 };
 
 const CNodeState* PeerManagerImpl::State(NodeId pnode) const
@@ -1851,6 +1907,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         }
     }
     LogDebug(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
+    OnHistoricalFetchPeerDisconnected(nodeid);
 }
 
 bool PeerManagerImpl::HasAllDesirableServiceFlags(ServiceFlags services) const
@@ -2150,6 +2207,509 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
     }
 }
 
+PeerManagerImpl::~PeerManagerImpl()
+{
+    std::vector<HistoricalBlockFetchCallback> callbacks;
+    {
+        LOCK(m_historical_fetch_mutex);
+        for (auto& [hash, entry] : m_historical_fetches) {
+            for (auto& [req_id, cb] : entry.waiters) {
+                callbacks.push_back(std::move(cb));
+            }
+        }
+        m_historical_fetches.clear();
+        m_historical_request_to_hash.clear();
+        m_peer_active_historical_fetch.clear();
+        m_historical_reserved_bytes = 0;
+    }
+    for (auto& cb : callbacks) {
+        if (cb) cb(util::Unexpected{HistoricalBlockFetchError::Cancelled});
+    }
+}
+
+size_t PeerManagerImpl::EffectiveHistoricalFetchMaxBytes() const
+{
+    return m_opts.historical_fetch_max_bytes > 0 ? m_opts.historical_fetch_max_bytes : ESTIMATED_DECODED_HISTORICAL_BLOCK_BYTES;
+}
+
+size_t PeerManagerImpl::HistoricalFetchSlotBytes() const
+{
+    return std::min(ESTIMATED_DECODED_HISTORICAL_BLOCK_BYTES, EffectiveHistoricalFetchMaxBytes());
+}
+
+bool PeerManagerImpl::IsHistoricalFetchPausedForSyncLocked() const
+{
+    AssertLockHeld(cs_main);
+    if (m_chainman.m_blockman.LoadingBlocks()) return true;
+    if (m_chainman.IsInitialBlockDownload()) return true;
+    if (!mapBlocksInFlight.empty()) return true;
+    const CBlockIndex* tip{m_chainman.ActiveTip()};
+    if (!tip) return true;
+    if (m_chainman.m_best_header && m_chainman.m_best_header->nChainWork > tip->nChainWork) {
+        return true;
+    }
+    return false;
+}
+
+std::vector<NodeId> PeerManagerImpl::GetEligibleHistoricalFetchPeers() const
+{
+    std::set<NodeId> connected_nodes;
+    m_connman.ForEachNode([&connected_nodes](CNode* pnode) {
+        if (pnode->fSuccessfullyConnected && !pnode->fDisconnect) {
+            connected_nodes.insert(pnode->GetId());
+        }
+    });
+
+    std::vector<NodeId> eligible;
+    for (const PeerRef& peer_ref : GetAllPeers()) {
+        if (!peer_ref) continue;
+        if (!connected_nodes.contains(peer_ref->m_id)) continue;
+        const ServiceFlags services{peer_ref->m_their_services.load()};
+        if ((services & NODE_NETWORK) == 0 || (services & NODE_WITNESS) == 0) continue;
+        const bool discouraged{WITH_LOCK(peer_ref->m_misbehavior_mutex, return peer_ref->m_should_discourage)};
+        if (discouraged) continue;
+        eligible.push_back(peer_ref->m_id);
+    }
+    std::sort(eligible.begin(), eligible.end());
+    return eligible;
+}
+
+bool PeerManagerImpl::ReleaseHistoricalEntryLocked(std::map<uint256, HistoricalBlockFetchEntry>::iterator entry_it)
+{
+    AssertLockHeld(m_historical_fetch_mutex);
+    auto& entry{entry_it->second};
+    const bool had_active{entry.reserved_bytes > 0 || entry.current_peer.has_value()};
+    Assume(m_historical_reserved_bytes >= entry.reserved_bytes);
+    m_historical_reserved_bytes -= entry.reserved_bytes;
+    entry.reserved_bytes = 0;
+    if (entry.current_peer) {
+        auto peer_it = m_peer_active_historical_fetch.find(*entry.current_peer);
+        if (peer_it != m_peer_active_historical_fetch.end() && peer_it->second == entry.hash) {
+            m_peer_active_historical_fetch.erase(peer_it);
+        }
+        entry.current_peer.reset();
+    }
+    if (!entry.tried_peers.empty()) {
+        m_recently_completed_historical.push_back(RecentlyCompletedHistorical{
+            .hash = entry.hash,
+            .tried_peers = std::move(entry.tried_peers),
+        });
+        while (m_recently_completed_historical.size() > MAX_RECENTLY_COMPLETED_HISTORICAL) {
+            m_recently_completed_historical.pop_front();
+        }
+    }
+    m_historical_fetches.erase(entry_it);
+    return had_active;
+}
+
+uint64_t PeerManagerImpl::FetchHistoricalBlock(const uint256& hash, HistoricalBlockFetchCallback on_done)
+{
+    bool on_active_chain{false};
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
+        const CBlockIndex* tip{m_chainman.ActiveTip()};
+        on_active_chain = (pindex != nullptr && tip != nullptr &&
+                           m_chainman.ActiveChain().Contains(*pindex) &&
+                           pindex->nHeight <= tip->nHeight);
+    }
+    if (!on_active_chain) {
+        if (on_done) on_done(util::Unexpected{HistoricalBlockFetchError::NotFoundOnActiveChain});
+        return 0;
+    }
+
+    uint64_t request_id{0};
+    {
+        LOCK(m_historical_fetch_mutex);
+        request_id = m_next_historical_fetch_id++;
+        m_historical_request_to_hash.emplace(request_id, hash);
+        auto [it, inserted] = m_historical_fetches.try_emplace(hash);
+        if (inserted) {
+            it->second.hash = hash;
+            it->second.enqueue_seq = ++m_historical_enqueue_seq;
+        }
+        it->second.waiters.emplace(request_id, std::move(on_done));
+    }
+
+    PumpHistoricalBlockFetches();
+    return WITH_LOCK(m_historical_fetch_mutex, return m_historical_request_to_hash.contains(request_id) ? request_id : uint64_t{0});
+}
+
+void PeerManagerImpl::CancelHistoricalBlockFetch(uint64_t request_id)
+{
+    if (request_id == 0) return;
+
+    HistoricalBlockFetchCallback cancelled_cb;
+    bool released_slot{false};
+    {
+        LOCK(m_historical_fetch_mutex);
+        auto req_it = m_historical_request_to_hash.find(request_id);
+        if (req_it == m_historical_request_to_hash.end()) return;
+        const uint256 hash{req_it->second};
+        m_historical_request_to_hash.erase(req_it);
+
+        auto entry_it = m_historical_fetches.find(hash);
+        if (entry_it != m_historical_fetches.end()) {
+            auto& entry{entry_it->second};
+            auto waiter_it = entry.waiters.find(request_id);
+            if (waiter_it != entry.waiters.end()) {
+                cancelled_cb = std::move(waiter_it->second);
+                entry.waiters.erase(waiter_it);
+            }
+            if (entry.waiters.empty()) {
+                released_slot = ReleaseHistoricalEntryLocked(entry_it);
+            }
+        }
+    }
+
+    if (cancelled_cb) {
+        cancelled_cb(util::Unexpected{HistoricalBlockFetchError::Cancelled});
+    }
+    if (released_slot) {
+        PumpHistoricalBlockFetches();
+    }
+}
+
+PeerManager::HistoricalFetchStats PeerManagerImpl::GetHistoricalFetchStats() const
+{
+    LOCK(m_historical_fetch_mutex);
+    return HistoricalFetchStats{
+        .pending_requests = m_historical_fetches.size(),
+        .active_requests = m_peer_active_historical_fetch.size(),
+        .reserved_bytes = m_historical_reserved_bytes,
+    };
+}
+
+void PeerManagerImpl::PumpHistoricalBlockFetches()
+{
+    constexpr size_t MAX_SEND_RETRY_PASSES{8};
+    for (size_t pass{0}; pass < MAX_SEND_RETRY_PASSES; ++pass) {
+        std::vector<uint256> tracked_hashes;
+        {
+            LOCK(m_historical_fetch_mutex);
+            if (m_historical_fetches.empty()) return;
+            tracked_hashes.reserve(m_historical_fetches.size());
+            for (const auto& [hash, _] : m_historical_fetches) {
+                tracked_hashes.push_back(hash);
+            }
+        }
+
+        std::vector<uint256> not_on_active_chain;
+        bool paused_for_sync{false};
+        {
+            LOCK(cs_main);
+            paused_for_sync = IsHistoricalFetchPausedForSyncLocked();
+            const CBlockIndex* tip{m_chainman.ActiveTip()};
+            for (const uint256& hash : tracked_hashes) {
+                const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
+                if (!pindex || !tip || !m_chainman.ActiveChain().Contains(*pindex) || pindex->nHeight > tip->nHeight) {
+                    not_on_active_chain.push_back(hash);
+                }
+            }
+        }
+
+        std::vector<NodeId> eligible_peers;
+        if (!paused_for_sync) {
+            eligible_peers = GetEligibleHistoricalFetchPeers();
+        }
+
+        std::vector<std::pair<HistoricalBlockFetchCallback, HistoricalBlockFetchError>> failures;
+        std::vector<std::pair<NodeId, uint256>> dispatches;
+        const auto now{NodeClock::now()};
+        const size_t max_attempts{std::max<size_t>(1, m_opts.historical_fetch_max_attempts)};
+        const size_t max_bytes{EffectiveHistoricalFetchMaxBytes()};
+        const size_t slot_bytes{HistoricalFetchSlotBytes()};
+
+        {
+            LOCK(m_historical_fetch_mutex);
+            auto fail_entry = [&](std::map<uint256, HistoricalBlockFetchEntry>::iterator it, HistoricalBlockFetchError err) EXCLUSIVE_LOCKS_REQUIRED(m_historical_fetch_mutex) {
+                for (auto& [req_id, cb] : it->second.waiters) {
+                    m_historical_request_to_hash.erase(req_id);
+                    failures.emplace_back(std::move(cb), err);
+                }
+                it->second.waiters.clear();
+                ReleaseHistoricalEntryLocked(it);
+            };
+
+            for (const uint256& hash : not_on_active_chain) {
+                auto it = m_historical_fetches.find(hash);
+                if (it != m_historical_fetches.end()) {
+                    fail_entry(it, HistoricalBlockFetchError::NotFoundOnActiveChain);
+                }
+            }
+
+            // Check in-flight timeouts and release stalled peers without disconnecting them.
+            std::vector<uint256> timed_out_hashes;
+            for (auto& [hash, entry] : m_historical_fetches) {
+                if (!entry.current_peer) continue;
+                if (now < entry.attempt_started) {
+                    entry.attempt_started = now;
+                    entry.attempt_deadline = now + m_opts.historical_fetch_timeout;
+                    continue;
+                }
+                if (now < entry.attempt_deadline) continue;
+
+                const NodeId timed_out_peer{*entry.current_peer};
+                LogDebug(BCLog::NET, "Historical block fetch %s timed out on peer=%d; rotating without disconnecting\n",
+                         hash.ToString(), timed_out_peer);
+                auto peer_it = m_peer_active_historical_fetch.find(timed_out_peer);
+                if (peer_it != m_peer_active_historical_fetch.end() && peer_it->second == hash) {
+                    m_peer_active_historical_fetch.erase(peer_it);
+                }
+                entry.current_peer.reset();
+                Assume(m_historical_reserved_bytes >= entry.reserved_bytes);
+                m_historical_reserved_bytes -= entry.reserved_bytes;
+                entry.reserved_bytes = 0;
+                entry.had_timeout = true;
+
+                if (entry.tried_peers.size() >= max_attempts) {
+                    timed_out_hashes.push_back(hash);
+                }
+            }
+            for (const uint256& hash : timed_out_hashes) {
+                auto it = m_historical_fetches.find(hash);
+                if (it != m_historical_fetches.end()) {
+                    fail_entry(it, HistoricalBlockFetchError::TimedOut);
+                }
+            }
+
+            if (!paused_for_sync) {
+                std::vector<std::pair<uint64_t, uint256>> queued;
+                for (const auto& [hash, entry] : m_historical_fetches) {
+                    if (!entry.current_peer) {
+                        queued.emplace_back(entry.enqueue_seq, hash);
+                    }
+                }
+                std::sort(queued.begin(), queued.end());
+
+                for (const auto& [_, hash] : queued) {
+                    auto it = m_historical_fetches.find(hash);
+                    if (it == m_historical_fetches.end() || it->second.current_peer) continue;
+                    auto& entry{it->second};
+
+                    if (eligible_peers.empty()) {
+                        fail_entry(it, HistoricalBlockFetchError::NoArchivalPeers);
+                        continue;
+                    }
+
+                    bool any_untried{false};
+                    for (NodeId candidate : eligible_peers) {
+                        if (!entry.tried_peers.contains(candidate)) {
+                            any_untried = true;
+                            break;
+                        }
+                    }
+                    if (!any_untried) {
+                        fail_entry(it, entry.had_timeout ? HistoricalBlockFetchError::TimedOut : HistoricalBlockFetchError::NoArchivalPeers);
+                        continue;
+                    }
+
+                    if (m_historical_reserved_bytes + slot_bytes > max_bytes) {
+                        break;
+                    }
+
+                    std::optional<NodeId> chosen;
+                    const size_t num_peers{eligible_peers.size()};
+                    for (size_t offset{0}; offset < num_peers; ++offset) {
+                        const size_t idx{(m_historical_peer_rr + offset) % num_peers};
+                        const NodeId candidate{eligible_peers[idx]};
+                        if (entry.tried_peers.contains(candidate)) continue;
+                        if (m_peer_active_historical_fetch.contains(candidate)) continue;
+                        chosen = candidate;
+                        m_historical_peer_rr = (idx + 1) % num_peers;
+                        break;
+                    }
+                    if (!chosen) continue;
+
+                    entry.current_peer = *chosen;
+                    entry.tried_peers.insert(*chosen);
+                    entry.attempt_started = now;
+                    entry.attempt_deadline = now + m_opts.historical_fetch_timeout;
+                    entry.reserved_bytes = slot_bytes;
+                    m_historical_reserved_bytes += slot_bytes;
+                    m_peer_active_historical_fetch.emplace(*chosen, hash);
+                    dispatches.emplace_back(*chosen, hash);
+                }
+            }
+        }
+
+        for (auto& [cb, err] : failures) {
+            if (cb) cb(util::Unexpected{err});
+        }
+
+        std::vector<std::pair<NodeId, uint256>> failed_sends;
+        for (const auto& [peer_id, hash] : dispatches) {
+            std::vector<CInv> invs{CInv(MSG_BLOCK | MSG_WITNESS_FLAG, hash)};
+            const bool sent = m_connman.ForNode(peer_id, [this, &invs](CNode* node) {
+                if (node->fDisconnect || !node->fSuccessfullyConnected) return false;
+                this->MakeAndPushMessage(*node, NetMsgType::GETDATA, invs);
+                return true;
+            });
+            if (sent) {
+                LogDebug(BCLog::NET, "Requesting ephemeral historical block %s from peer=%d\n", hash.ToString(), peer_id);
+            } else {
+                failed_sends.emplace_back(peer_id, hash);
+            }
+        }
+
+        if (failed_sends.empty()) return;
+
+        {
+            LOCK(m_historical_fetch_mutex);
+            for (const auto& [peer_id, hash] : failed_sends) {
+                auto peer_it = m_peer_active_historical_fetch.find(peer_id);
+                if (peer_it != m_peer_active_historical_fetch.end() && peer_it->second == hash) {
+                    m_peer_active_historical_fetch.erase(peer_it);
+                }
+                auto entry_it = m_historical_fetches.find(hash);
+                if (entry_it != m_historical_fetches.end() && entry_it->second.current_peer == peer_id) {
+                    entry_it->second.current_peer.reset();
+                    Assume(m_historical_reserved_bytes >= entry_it->second.reserved_bytes);
+                    m_historical_reserved_bytes -= entry_it->second.reserved_bytes;
+                    entry_it->second.reserved_bytes = 0;
+                }
+            }
+        }
+    }
+}
+
+bool PeerManagerImpl::TryHandleHistoricalBlock(Peer& peer, const std::shared_ptr<const CBlock>& pblock, const uint256& hash)
+{
+    bool matches_active{false};
+    bool matches_recent_duplicate{false};
+    {
+        LOCK(m_historical_fetch_mutex);
+        auto it = m_historical_fetches.find(hash);
+        if (it != m_historical_fetches.end() && it->second.tried_peers.contains(peer.m_id)) {
+            matches_active = true;
+        } else {
+            for (const auto& rec : m_recently_completed_historical) {
+                if (rec.hash == hash && rec.tried_peers.contains(peer.m_id)) {
+                    matches_recent_duplicate = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (matches_recent_duplicate) {
+        LogDebug(BCLog::NET, "Ignoring duplicate late historical block %s from peer=%d\n", hash.ToString(), peer.m_id);
+        return true;
+    }
+    if (!matches_active) {
+        return false;
+    }
+
+    bool on_active_chain{false};
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
+        const CBlockIndex* tip{m_chainman.ActiveTip()};
+        on_active_chain = (pindex != nullptr && tip != nullptr &&
+                           m_chainman.ActiveChain().Contains(*pindex) &&
+                           pindex->nHeight <= tip->nHeight);
+    }
+
+    if (!on_active_chain) {
+        std::vector<HistoricalBlockFetchCallback> callbacks;
+        {
+            LOCK(m_historical_fetch_mutex);
+            auto it = m_historical_fetches.find(hash);
+            if (it != m_historical_fetches.end()) {
+                for (auto& [req_id, cb] : it->second.waiters) {
+                    m_historical_request_to_hash.erase(req_id);
+                    callbacks.push_back(std::move(cb));
+                }
+                it->second.waiters.clear();
+                ReleaseHistoricalEntryLocked(it);
+            }
+        }
+        for (auto& cb : callbacks) {
+            if (cb) cb(util::Unexpected{HistoricalBlockFetchError::NotFoundOnActiveChain});
+        }
+        PumpHistoricalBlockFetches();
+        return true;
+    }
+
+    BlockValidationState state;
+    if (!CheckBlock(*pblock, state, m_chainparams.GetConsensus(), /*fCheckPOW=*/true, /*fCheckMerkleRoot=*/true)) {
+        LogDebug(BCLog::NET, "Received invalid historical block %s from peer=%d: %s\n",
+                 hash.ToString(), peer.m_id, state.ToString());
+        Misbehaving(peer, strprintf("invalid historical block: %s", state.ToString()));
+        OnHistoricalFetchPeerFailed(peer.m_id, hash);
+        return true;
+    }
+
+    std::vector<HistoricalBlockFetchCallback> callbacks;
+    {
+        LOCK(m_historical_fetch_mutex);
+        auto it = m_historical_fetches.find(hash);
+        if (it != m_historical_fetches.end()) {
+            for (auto& [req_id, cb] : it->second.waiters) {
+                m_historical_request_to_hash.erase(req_id);
+                callbacks.push_back(std::move(cb));
+            }
+            it->second.waiters.clear();
+            ReleaseHistoricalEntryLocked(it);
+        }
+    }
+
+    LogDebug(BCLog::NET, "Delivered ephemeral historical block %s from peer=%d to %u waiter(s)\n",
+             hash.ToString(), peer.m_id, callbacks.size());
+    for (auto& cb : callbacks) {
+        if (cb) cb(pblock);
+    }
+    PumpHistoricalBlockFetches();
+    return true;
+}
+
+void PeerManagerImpl::OnHistoricalFetchPeerDisconnected(NodeId nodeid)
+{
+    bool changed{false};
+    {
+        LOCK(m_historical_fetch_mutex);
+        auto peer_it = m_peer_active_historical_fetch.find(nodeid);
+        if (peer_it != m_peer_active_historical_fetch.end()) {
+            const uint256 hash{peer_it->second};
+            m_peer_active_historical_fetch.erase(peer_it);
+            auto entry_it = m_historical_fetches.find(hash);
+            if (entry_it != m_historical_fetches.end() && entry_it->second.current_peer == nodeid) {
+                entry_it->second.current_peer.reset();
+                Assume(m_historical_reserved_bytes >= entry_it->second.reserved_bytes);
+                m_historical_reserved_bytes -= entry_it->second.reserved_bytes;
+                entry_it->second.reserved_bytes = 0;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        PumpHistoricalBlockFetches();
+    }
+}
+
+void PeerManagerImpl::OnHistoricalFetchPeerFailed(NodeId nodeid, const uint256& hash)
+{
+    bool changed{false};
+    {
+        LOCK(m_historical_fetch_mutex);
+        auto peer_it = m_peer_active_historical_fetch.find(nodeid);
+        if (peer_it != m_peer_active_historical_fetch.end() && peer_it->second == hash) {
+            m_peer_active_historical_fetch.erase(peer_it);
+            auto entry_it = m_historical_fetches.find(hash);
+            if (entry_it != m_historical_fetches.end() && entry_it->second.current_peer == nodeid) {
+                entry_it->second.current_peer.reset();
+                Assume(m_historical_reserved_bytes >= entry_it->second.reserved_bytes);
+                m_historical_reserved_bytes -= entry_it->second.reserved_bytes;
+                entry_it->second.reserved_bytes = 0;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        PumpHistoricalBlockFetches();
+    }
+}
+
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
     // Stale tip checking and peer eviction are on two different timers, but we
@@ -2166,6 +2726,8 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
     if (m_opts.private_broadcast) {
         scheduler.scheduleFromNow([&] { ReattemptPrivateBroadcast(scheduler); }, 0min);
     }
+
+    scheduler.scheduleEvery([this] { this->PumpHistoricalBlockFetches(); }, std::chrono::milliseconds{250});
 }
 
 void PeerManagerImpl::ActiveTipChange(const CBlockIndex& new_tip, bool is_ibd)
@@ -2315,6 +2877,10 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     }
 
     m_connman.WakeMessageHandler();
+
+    if (WITH_LOCK(m_historical_fetch_mutex, return !m_historical_fetches.empty())) {
+        PumpHistoricalBlockFetches();
+    }
 }
 
 /**
@@ -5120,12 +5686,19 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                            /*check_witness_root=*/DeploymentActiveAfter(prev_block, m_chainman, Consensus::DEPLOYMENT_SEGWIT))) {
             LogDebug(BCLog::NET, "Received mutated block from peer=%d\n", peer.m_id);
             Misbehaving(peer, "mutated block");
-            WITH_LOCK(cs_main, RemoveBlockRequest(pblock->GetHash(), peer.m_id));
+            const uint256 mutated_hash{pblock->GetHash()};
+            WITH_LOCK(cs_main, RemoveBlockRequest(mutated_hash, peer.m_id));
+            OnHistoricalFetchPeerFailed(peer.m_id, mutated_hash);
+            return;
+        }
+
+        const uint256 hash(pblock->GetHash());
+        const bool requested_for_consensus{WITH_LOCK(cs_main, return IsBlockRequested(hash))};
+        if (!requested_for_consensus && TryHandleHistoricalBlock(peer, pblock, hash)) {
             return;
         }
 
         bool forceProcessing = false;
-        const uint256 hash(pblock->GetHash());
         bool min_pow_checked = false;
         {
             LOCK(cs_main);

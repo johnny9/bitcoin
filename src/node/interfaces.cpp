@@ -86,10 +86,15 @@
 #include <utility>
 #include <vector>
 
+using interfaces::BlockFetchError;
+using interfaces::BlockFetchHandle;
+using interfaces::BlockFilterMatchBatch;
+using interfaces::BlockFilterMatcher;
 using interfaces::BlockRef;
 using interfaces::BlockTemplate;
 using interfaces::BlockTip;
 using interfaces::Chain;
+using interfaces::FetchBlockCallback;
 using interfaces::FoundBlock;
 using interfaces::Handler;
 using interfaces::MakeSignalHandler;
@@ -603,7 +608,7 @@ public:
         LOCK(::cs_main);
         if (chainman().ActiveChainstate().m_assumeutxo != Assumeutxo::VALIDATED) return std::nullopt;
         const CBlockIndex* indexed{chainman().m_blockman.LookupBlockIndex(summary.best_block_hash)};
-        if (!indexed || !chainman().ActiveChain().Contains(indexed)) return std::nullopt;
+        if (!indexed || !chainman().ActiveChain().Contains(*indexed)) return std::nullopt;
         return indexed->nHeight;
     }
     std::unique_ptr<BlockFilterMatcher> createBlockFilterMatcher(
@@ -634,7 +639,7 @@ public:
                         return util::Unexpected<std::string>{"Active chain is not fully validated."};
                     }
                     const CBlockIndex* anchor{m_chainman.m_blockman.LookupBlockIndex(stop_hash)};
-                    if (!anchor || !m_chainman.ActiveChain().Contains(anchor)) {
+                    if (!anchor || !m_chainman.ActiveChain().Contains(*anchor)) {
                         return util::Unexpected<std::string>{"The blockchain changed during recovery. Retry wallet history recovery."};
                     }
                     if (start_height > anchor->nHeight) {
@@ -695,7 +700,7 @@ public:
         {
             LOCK(::cs_main);
             pindex = chainman().m_blockman.LookupBlockIndex(hash);
-            if (!pindex || !chainman().ActiveChain().Contains(pindex)) {
+            if (!pindex || !chainman().ActiveChain().Contains(*pindex)) {
                 on_done(util::Unexpected<BlockFetchError>{BlockFetchError::NotFoundOnActiveChain});
                 return std::make_unique<NoopHandle>();
             }
@@ -709,116 +714,69 @@ public:
             }
         }
 
-        if (!m_node.connman || !m_node.peerman || !m_node.scheduler) {
+        if (ShutdownRequested(m_node)) {
+            on_done(util::Unexpected<BlockFetchError>{BlockFetchError::Cancelled});
+            return std::make_unique<NoopHandle>();
+        }
+
+        if (!m_node.peerman) {
             on_done(util::Unexpected<BlockFetchError>{BlockFetchError::NoArchivalPeers});
             return std::make_unique<NoopHandle>();
         }
 
-        // Phase 1a disk-backed MVP using PeerManager::FetchBlock + scheduler polling.
-        struct DiskFetchState : std::enable_shared_from_this<DiskFetchState> {
-            NodeContext& node;
-            uint256 hash;
-            Mutex mutex;
-            bool finished GUARDED_BY(mutex){false};
-            FetchBlockCallback callback GUARDED_BY(mutex);
-            std::vector<NodeId> peers;
-            size_t peer_idx{0};
-            std::chrono::steady_clock::time_point attempt_deadline{};
-            bool requested{false};
-
-            DiskFetchState(NodeContext& n, uint256 h, FetchBlockCallback cb)
-                : node{n}, hash{h}, callback{std::move(cb)} {}
-
-            void finish(util::Expected<std::shared_ptr<const CBlock>, BlockFetchError> res)
-            {
-                FetchBlockCallback cb;
-                {
-                    LOCK(mutex);
-                    if (finished) return;
-                    finished = true;
-                    cb = std::move(callback);
-                }
-                if (cb) cb(std::move(res));
+        auto map_error = [](PeerManager::HistoricalBlockFetchError err) {
+            switch (err) {
+            case PeerManager::HistoricalBlockFetchError::NotFoundOnActiveChain:
+                return BlockFetchError::NotFoundOnActiveChain;
+            case PeerManager::HistoricalBlockFetchError::NoArchivalPeers:
+                return BlockFetchError::NoArchivalPeers;
+            case PeerManager::HistoricalBlockFetchError::TimedOut:
+                return BlockFetchError::TimedOut;
+            case PeerManager::HistoricalBlockFetchError::Cancelled:
+                return BlockFetchError::Cancelled;
+            case PeerManager::HistoricalBlockFetchError::PausedForSync:
+                return BlockFetchError::PausedForSync;
+            case PeerManager::HistoricalBlockFetchError::Failed:
+                return BlockFetchError::Failed;
             }
-
-            void step()
-            {
-                {
-                    LOCK(mutex);
-                    if (finished) return;
-                }
-                if (ShutdownRequested(node)) {
-                    finish(util::Unexpected<BlockFetchError>{BlockFetchError::Cancelled});
-                    return;
-                }
-                const CBlockIndex* idx{nullptr};
-                bool available{false};
-                {
-                    LOCK(::cs_main);
-                    idx = node.chainman->m_blockman.LookupBlockIndex(hash);
-                    if (!idx || !node.chainman->ActiveChain().Contains(idx)) {
-                        finish(util::Unexpected<BlockFetchError>{BlockFetchError::NotFoundOnActiveChain});
-                        return;
-                    }
-                    available = (idx->nStatus & BLOCK_HAVE_DATA) != 0;
-                }
-                if (available) {
-                    auto block{std::make_shared<CBlock>()};
-                    if (node.chainman->m_blockman.ReadBlock(*block, *idx)) {
-                        finish(std::shared_ptr<const CBlock>{std::move(block)});
-                        return;
-                    }
-                }
-                const auto now{std::chrono::steady_clock::now()};
-                if (!requested || now >= attempt_deadline) {
-                    if (peers.empty()) {
-                        std::vector<CNodeStats> stats;
-                        node.connman->GetNodeStats(stats);
-                        for (const auto& s : stats) {
-                            if ((s.nServices & NODE_NETWORK) && (s.nServices & NODE_WITNESS)) {
-                                peers.push_back(s.nodeid);
-                                if (peers.size() >= 4) break;
-                            }
-                        }
-                        if (peers.empty()) {
-                            finish(util::Unexpected<BlockFetchError>{BlockFetchError::NoArchivalPeers});
-                            return;
-                        }
-                    }
-                    requested = false;
-                    while (peer_idx < peers.size()) {
-                        const NodeId peer{peers[peer_idx++]};
-                        if (node.peerman->FetchBlock(peer, *idx)) {
-                            requested = true;
-                            attempt_deadline = now + std::chrono::seconds{15};
-                            break;
-                        }
-                    }
-                    if (!requested) {
-                        finish(util::Unexpected<BlockFetchError>{BlockFetchError::TimedOut});
-                        return;
-                    }
-                }
-                auto self{shared_from_this()};
-                node.scheduler->scheduleFromNow([self] { self->step(); }, std::chrono::milliseconds{50});
-            }
+            return BlockFetchError::Failed;
         };
 
-        class DiskFetchHandle final : public BlockFetchHandle
+        const uint64_t request_id{m_node.peerman->FetchHistoricalBlock(
+            hash,
+            [cb = std::move(on_done), map_error](
+                util::Expected<std::shared_ptr<const CBlock>, PeerManager::HistoricalBlockFetchError> result) mutable {
+                if (!cb) return;
+                if (result) {
+                    cb(std::move(*result));
+                } else {
+                    cb(util::Unexpected<BlockFetchError>{map_error(result.error())});
+                }
+            })};
+
+        if (request_id == 0) {
+            return std::make_unique<NoopHandle>();
+        }
+
+        class PeerManagerFetchHandle final : public BlockFetchHandle
         {
         public:
-            explicit DiskFetchHandle(std::shared_ptr<DiskFetchState> state) : m_state{std::move(state)} {}
+            PeerManagerFetchHandle(NodeContext& node, uint64_t id) : m_node{node}, m_id{id} {}
+            ~PeerManagerFetchHandle() override { cancel(); }
             void cancel() override
             {
-                if (m_state) m_state->finish(util::Unexpected<BlockFetchError>{BlockFetchError::Cancelled});
+                const uint64_t id{m_id.exchange(0)};
+                if (id != 0 && m_node.peerman) {
+                    m_node.peerman->CancelHistoricalBlockFetch(id);
+                }
             }
+
         private:
-            std::shared_ptr<DiskFetchState> m_state;
+            NodeContext& m_node;
+            std::atomic<uint64_t> m_id;
         };
 
-        auto state{std::make_shared<DiskFetchState>(m_node, hash, std::move(on_done))};
-        m_node.scheduler->scheduleFromNow([state] { state->step(); }, std::chrono::milliseconds{0});
-        return std::make_unique<DiskFetchHandle>(std::move(state));
+        return std::make_unique<PeerManagerFetchHandle>(m_node, request_id);
     }
     bool findBlock(const uint256& hash, const FoundBlock& block) override
     {

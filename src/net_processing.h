@@ -19,12 +19,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 class AddrMan;
+class CBlock;
 class CTxMemPool;
 class ChainstateManager;
 class BanMan;
@@ -110,6 +112,30 @@ public:
         bool private_broadcast{DEFAULT_PRIVATE_BROADCAST};
         //! Maximum per-second rate for sending transaction inventory to peers.
         unsigned int tx_send_rate{DEFAULT_TX_SEND_RATE};
+        //! Maximum decoded memory budget for concurrent ephemeral historical block fetches.
+        size_t historical_fetch_max_bytes{32 * 1024 * 1024};
+        //! Per-peer timeout before rotating a historical block fetch to another peer.
+        std::chrono::milliseconds historical_fetch_timeout{std::chrono::seconds{15}};
+        //! Maximum number of distinct archival peers attempted per historical block fetch.
+        size_t historical_fetch_max_attempts{4};
+    };
+
+    enum class HistoricalBlockFetchError {
+        NotFoundOnActiveChain,
+        NoArchivalPeers,
+        TimedOut,
+        Cancelled,
+        PausedForSync,
+        Failed,
+    };
+
+    using HistoricalBlockFetchCallback = std::function<void(
+        util::Expected<std::shared_ptr<const CBlock>, HistoricalBlockFetchError>)>;
+
+    struct HistoricalFetchStats {
+        size_t pending_requests{0};
+        size_t active_requests{0};
+        size_t reserved_bytes{0};
     };
 
     static std::unique_ptr<PeerManager> make(CConnman& connman, AddrMan& addrman,
@@ -124,6 +150,22 @@ public:
      * @param[in]  block_index  The blockindex
      */
     virtual util::Expected<void, std::string> FetchBlock(NodeId peer_id, const CBlockIndex& block_index) = 0;
+
+    /**
+     * Request an active-chain historical block to be fetched ephemerally in memory
+     * without writing it to blk*.dat or disconnecting slow peers. Returns a non-zero
+     * request id when scheduled asynchronously, or 0 if on_done was invoked synchronously.
+     */
+    virtual uint64_t FetchHistoricalBlock(const uint256& hash, HistoricalBlockFetchCallback on_done) = 0;
+
+    /** Cancel a pending ephemeral historical block fetch. */
+    virtual void CancelHistoricalBlockFetch(uint64_t request_id) = 0;
+
+    /** Drive timeouts, peer rotations, and queued historical block fetches. */
+    virtual void PumpHistoricalBlockFetches() = 0;
+
+    /** Return current historical fetch queue and reserved decoded-memory statistics. */
+    virtual HistoricalFetchStats GetHistoricalFetchStats() const = 0;
 
     /** Begin running background tasks, should only be called once */
     virtual void StartScheduledTasks(CScheduler& scheduler) = 0;
