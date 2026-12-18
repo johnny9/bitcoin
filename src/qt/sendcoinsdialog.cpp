@@ -160,6 +160,7 @@ void SendCoinsDialog::setModel(WalletModel *_model)
         }
 
         connect(_model, &WalletModel::balanceChanged, this, &SendCoinsDialog::setBalance);
+        connect(_model, &WalletModel::historyIncompleteChanged, this, &SendCoinsDialog::updateSendAvailability);
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &SendCoinsDialog::refreshBalance);
         refreshBalance();
 
@@ -204,6 +205,9 @@ void SendCoinsDialog::setModel(WalletModel *_model)
             ui->sendButton->setText(tr("Cr&eate Unsigned"));
             ui->sendButton->setToolTip(tr("Creates a Partially Signed Bitcoin Transaction (PSBT) for use with e.g. an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
         }
+        m_send_button_default_enabled = ui->sendButton->isEnabled();
+        m_send_button_default_tooltip = ui->sendButton->toolTip();
+        updateSendAvailability();
 
         // set the smartfee-sliders default value (wallets default conf.target or last stored value)
         QSettings settings;
@@ -465,6 +469,12 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     if(!model || !model->getOptionsModel())
         return;
 
+    if (model->isHistoryIncomplete()) {
+        Q_EMIT message(tr("Send Coins"), tr("Wallet history recovery must complete before sending coins."),
+                       CClientUIInterface::MSG_WARNING);
+        return;
+    }
+
     QString question_string, informative_text, detailed_text;
     if (!PrepareSendText(question_string, informative_text, detailed_text)) return;
     assert(m_current_transaction);
@@ -689,10 +699,29 @@ bool SendCoinsDialog::handlePaymentRequest(const SendCoinsRecipient &rv)
     return true;
 }
 
+void SendCoinsDialog::updateSendAvailability()
+{
+    if (!model) return;
+    if (model->isHistoryIncomplete()) {
+        ui->sendButton->setEnabled(false);
+        ui->sendButton->setToolTip(tr("Sending is disabled while wallet history is incomplete."));
+    } else {
+        ui->sendButton->setEnabled(m_send_button_default_enabled);
+        ui->sendButton->setToolTip(m_send_button_default_tooltip);
+    }
+    if (model->getOptionsModel()) {
+        setBalance(model->getCachedBalance());
+    }
+}
+
 void SendCoinsDialog::setBalance(const interfaces::WalletBalances& balances)
 {
     if(model && model->getOptionsModel())
     {
+        if (model->isHistoryIncomplete()) {
+            ui->labelBalance->setText(tr("Incomplete"));
+            return;
+        }
         CAmount balance = balances.balance;
         if (model->wallet().hasExternalSigner()) {
             ui->labelBalanceName->setText(tr("External balance:"));

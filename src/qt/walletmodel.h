@@ -23,6 +23,7 @@ class AddressTableModel;
 class ClientModel;
 class OptionsModel;
 class PlatformStyle;
+class PrunedHistoryRecoveryController;
 class RecentRequestsTableModel;
 class SendCoinsRecipient;
 class TransactionTableModel;
@@ -76,6 +77,8 @@ public:
     AddressTableModel* getAddressTableModel() const;
     TransactionTableModel* getTransactionTableModel() const;
     RecentRequestsTableModel* getRecentRequestsTableModel() const;
+    PrunedHistoryRecoveryController* getHistoryRecoveryController() const;
+    bool isHistoryIncomplete() const;
 
     EncryptionStatus getEncryptionStatus() const;
 
@@ -173,6 +176,7 @@ private:
     AddressTableModel* addressTableModel{nullptr};
     TransactionTableModel* transactionTableModel{nullptr};
     RecentRequestsTableModel* recentRequestsTableModel{nullptr};
+    PrunedHistoryRecoveryController* m_history_recovery{nullptr};
 
     // Cache some values to be able to detect changes
     interfaces::WalletBalances m_cached_balances;
@@ -212,6 +216,9 @@ Q_SIGNALS:
 
     // Notify that there are now keys in the keypool
     void canGetAddressesChanged();
+
+    // Notify that pruned wallet history recovery completeness changed
+    void historyIncompleteChanged(bool incomplete);
 
     void timerTimeout();
 

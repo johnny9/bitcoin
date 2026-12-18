@@ -53,6 +53,9 @@ private:
     ClientModel* clientModel{nullptr};
     WalletModel* walletModel{nullptr};
     bool m_privacy{false};
+    QString m_default_balance_tooltip;
+    QString m_default_unconfirmed_tooltip;
+    QString m_default_total_tooltip;
 
     const PlatformStyle* m_platform_style;
 
@@ -62,6 +65,7 @@ private:
 private Q_SLOTS:
     void LimitTransactionRows();
     void updateDisplayUnit();
+    void updateHistoryRecoveryDisplay();
     void handleTransactionClicked(const QModelIndex &index);
     void updateAlerts(const QString &warnings);
     void setMonospacedFont(const QFont&);

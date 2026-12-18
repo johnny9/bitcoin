@@ -10,6 +10,7 @@
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/paymentserver.h>
+#include <qt/prunedhistoryrecoverycontroller.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/transactiontablemodel.h>
@@ -51,12 +52,24 @@ WalletModel::WalletModel(std::unique_ptr<interfaces::Wallet> wallet, ClientModel
     addressTableModel = new AddressTableModel(this);
     transactionTableModel = new TransactionTableModel(platformStyle, this);
     recentRequestsTableModel = new RecentRequestsTableModel(this);
+    m_history_recovery = new PrunedHistoryRecoveryController(*m_wallet, this);
+    connect(m_history_recovery, &PrunedHistoryRecoveryController::incompleteChanged, this, &WalletModel::historyIncompleteChanged);
+    connect(m_history_recovery, &PrunedHistoryRecoveryController::unlockRequested, this, &WalletModel::requireUnlock);
+    connect(m_history_recovery, &PrunedHistoryRecoveryController::transactionsUpdated, this, &WalletModel::updateTransaction);
+    connect(m_history_recovery, &PrunedHistoryRecoveryController::recoveryCompleted, this, [this] {
+        updateTransaction();
+        pollBalanceChanged();
+    });
+    connect(this, &WalletModel::unload, m_history_recovery, &PrunedHistoryRecoveryController::shutdown);
 
     subscribeToCoreSignals();
 }
 
 WalletModel::~WalletModel()
 {
+    if (m_history_recovery) {
+        m_history_recovery->shutdown();
+    }
     unsubscribeFromCoreSignals();
 }
 
@@ -72,12 +85,21 @@ void WalletModel::startPollBalance()
     connect(timer, &QTimer::timeout, this, &WalletModel::timerTimeout);
     GUIUtil::ExceptionSafeConnect(this, &WalletModel::timerTimeout, this, &WalletModel::pollBalanceChanged);
     timer->start(MODEL_UPDATE_DELAY);
+
+    if (m_history_recovery) {
+        m_history_recovery->start();
+    }
 }
 
 void WalletModel::setClientModel(ClientModel* client_model)
 {
     m_client_model = client_model;
-    if (!m_client_model) timer->stop();
+    if (!m_client_model) {
+        timer->stop();
+        if (m_history_recovery) {
+            m_history_recovery->shutdown();
+        }
+    }
 }
 
 void WalletModel::updateStatus()
@@ -300,6 +322,16 @@ TransactionTableModel* WalletModel::getTransactionTableModel() const
 RecentRequestsTableModel* WalletModel::getRecentRequestsTableModel() const
 {
     return recentRequestsTableModel;
+}
+
+PrunedHistoryRecoveryController* WalletModel::getHistoryRecoveryController() const
+{
+    return m_history_recovery;
+}
+
+bool WalletModel::isHistoryIncomplete() const
+{
+    return m_history_recovery && m_history_recovery->incomplete();
 }
 
 WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const

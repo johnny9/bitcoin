@@ -24,6 +24,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QStackedWidget>
 #include <QVBoxLayout>
 
 WalletFrame::WalletFrame(const PlatformStyle* _platformStyle, QWidget* parent)

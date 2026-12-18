@@ -179,6 +179,10 @@ if(ENABLE_WALLET)
       overviewpage.h
       paymentserver.cpp
       paymentserver.h
+      prunedhistoryrecoverybanner.cpp
+      prunedhistoryrecoverybanner.h
+      prunedhistoryrecoverycontroller.cpp
+      prunedhistoryrecoverycontroller.h
       psbtoperationsdialog.cpp
       psbtoperationsdialog.h
       qrimagewidget.cpp

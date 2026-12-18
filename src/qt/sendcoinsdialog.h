@@ -72,6 +72,8 @@ private:
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     bool fNewRecipientAllowed{true};
     bool fFeeMinimized{true};
+    bool m_send_button_default_enabled{true};
+    QString m_send_button_default_tooltip;
     const PlatformStyle *platformStyle;
 
     // Copy PSBT to clipboard and offer to save it.
@@ -94,6 +96,7 @@ private:
     bool signWithExternalSigner(PartiallySignedTransaction& psbt, CMutableTransaction& mtx, bool& complete);
     void updateFeeMinimizedLabel();
     void updateCoinControlState();
+    void updateSendAvailability();
 
 private Q_SLOTS:
     void sendButtonClicked(bool checked);

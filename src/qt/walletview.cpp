@@ -11,6 +11,7 @@
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
+#include <qt/prunedhistoryrecoverybanner.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/signverifymessagedialog.h>
@@ -27,14 +28,25 @@
 #include <QHBoxLayout>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QStackedWidget>
 #include <QVBoxLayout>
 
 WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platformStyle, QWidget* parent)
-    : QStackedWidget(parent),
+    : QWidget(parent),
       walletModel(wallet_model),
       platformStyle(_platformStyle)
 {
     assert(walletModel);
+
+    auto* root_layout = new QVBoxLayout(this);
+    root_layout->setContentsMargins(0, 0, 0, 0);
+    root_layout->setSpacing(0);
+
+    m_recovery_banner = new PrunedHistoryRecoveryBanner(walletModel->getHistoryRecoveryController(), this);
+    root_layout->addWidget(m_recovery_banner);
+
+    m_page_stack = new QStackedWidget(this);
+    root_layout->addWidget(m_page_stack, 1);
 
     // Create tabs
     overviewPage = new OverviewPage(platformStyle);
@@ -69,10 +81,10 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     usedReceivingAddressesPage = new AddressBookPage(platformStyle, AddressBookPage::ForEditing, AddressBookPage::ReceivingTab, this);
     usedReceivingAddressesPage->setModel(walletModel->getAddressTableModel());
 
-    addWidget(overviewPage);
-    addWidget(transactionsPage);
-    addWidget(receiveCoinsPage);
-    addWidget(sendCoinsPage);
+    m_page_stack->addWidget(overviewPage);
+    m_page_stack->addWidget(transactionsPage);
+    m_page_stack->addWidget(receiveCoinsPage);
+    m_page_stack->addWidget(sendCoinsPage);
 
     connect(overviewPage, &OverviewPage::transactionClicked, this, &WalletView::transactionClicked);
     // Clicking on a transaction on the overview pre-selects the transaction on the transaction history page
@@ -101,6 +113,14 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     // Handle changes in encryption status
     connect(walletModel, &WalletModel::encryptionStatusChanged, this, &WalletView::encryptionStatusChanged);
 
+    // Handle pruned history recovery status changes
+    connect(walletModel, &WalletModel::historyIncompleteChanged, this, &WalletView::historyIncompleteChanged);
+    connect(walletModel, &WalletModel::historyIncompleteChanged, this, [this](bool incomplete) {
+        if (incomplete && m_page_stack->currentWidget() == sendCoinsPage) {
+            gotoOverviewPage();
+        }
+    });
+
     // Balloon pop-up for new transaction
     connect(walletModel->getTransactionTableModel(), &TransactionTableModel::rowsInserted, this, &WalletView::processNewTransaction);
 
@@ -122,10 +142,24 @@ void WalletView::setClientModel(ClientModel *_clientModel)
     walletModel->setClientModel(_clientModel);
 }
 
+int WalletView::currentIndex() const
+{
+    return m_page_stack->currentIndex();
+}
+
+void WalletView::setCurrentIndex(int index)
+{
+    if (walletModel->isHistoryIncomplete() && m_page_stack->widget(index) == sendCoinsPage) {
+        gotoOverviewPage();
+        return;
+    }
+    m_page_stack->setCurrentIndex(index);
+}
+
 void WalletView::processNewTransaction(const QModelIndex& parent, int start, int /*end*/)
 {
-    // Prevent balloon-spam when initial block download is in progress
-    if (!clientModel || clientModel->node().isInitialBlockDownload()) {
+    // Prevent balloon-spam when initial block download or pruned history recovery is in progress
+    if (!clientModel || clientModel->node().isInitialBlockDownload() || walletModel->isHistoryIncomplete()) {
         return;
     }
 
@@ -145,22 +179,26 @@ void WalletView::processNewTransaction(const QModelIndex& parent, int start, int
 
 void WalletView::gotoOverviewPage()
 {
-    setCurrentWidget(overviewPage);
+    m_page_stack->setCurrentWidget(overviewPage);
 }
 
 void WalletView::gotoHistoryPage()
 {
-    setCurrentWidget(transactionsPage);
+    m_page_stack->setCurrentWidget(transactionsPage);
 }
 
 void WalletView::gotoReceiveCoinsPage()
 {
-    setCurrentWidget(receiveCoinsPage);
+    m_page_stack->setCurrentWidget(receiveCoinsPage);
 }
 
 void WalletView::gotoSendCoinsPage(QString addr)
 {
-    setCurrentWidget(sendCoinsPage);
+    if (walletModel->isHistoryIncomplete()) {
+        gotoOverviewPage();
+        return;
+    }
+    m_page_stack->setCurrentWidget(sendCoinsPage);
 
     if (!addr.isEmpty())
         sendCoinsPage->setAddress(addr);
@@ -192,6 +230,11 @@ void WalletView::gotoVerifyMessageTab(QString addr)
 
 bool WalletView::handlePaymentRequest(const SendCoinsRecipient& recipient)
 {
+    if (walletModel->isHistoryIncomplete()) {
+        Q_EMIT message(tr("Send Coins"), tr("Wallet history recovery must complete before creating a payment."),
+                       CClientUIInterface::MSG_WARNING);
+        return false;
+    }
     return sendCoinsPage->handlePaymentRequest(recipient);
 }
 

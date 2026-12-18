@@ -11,6 +11,7 @@
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
+#include <qt/prunedhistoryrecoverycontroller.h>
 #include <qt/transactionfilterproxy.h>
 #include <qt/transactionoverviewwidget.h>
 #include <qt/transactiontablemodel.h>
@@ -136,6 +137,9 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
     txdelegate(new TxViewDelegate(platformStyle, this))
 {
     ui->setupUi(this);
+    m_default_balance_tooltip = ui->labelBalance->toolTip();
+    m_default_unconfirmed_tooltip = ui->labelUnconfirmed->toolTip();
+    m_default_total_tooltip = ui->labelTotal->toolTip();
 
     // use a SingleColorIcon for the "out of sync warning" icon
     QIcon icon = m_platform_style->SingleColorIcon(QStringLiteral(":/icons/warning"));
@@ -186,6 +190,30 @@ OverviewPage::~OverviewPage()
 
 void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
 {
+    if (!walletModel || !walletModel->getOptionsModel()) return;
+
+    const auto* recovery{walletModel->getHistoryRecoveryController()};
+    if (recovery && recovery->enabled() && recovery->incomplete()) {
+        const auto state{recovery->state()};
+        const bool paused_or_error{state == PrunedHistoryRecoveryController::State::Error ||
+                                   (state == PrunedHistoryRecoveryController::State::Cancelled && !recovery->active())};
+        const QString placeholder{paused_or_error ? tr("Incomplete") : tr("Recovering…")};
+        const QString tooltip{tr("Wallet history recovery has not completed yet. Balances will be displayed once recovery finishes.")};
+        ui->labelBalance->setText(placeholder);
+        ui->labelUnconfirmed->setText(placeholder);
+        ui->labelTotal->setText(placeholder);
+        ui->labelBalance->setToolTip(tooltip);
+        ui->labelUnconfirmed->setToolTip(tooltip);
+        ui->labelTotal->setToolTip(tooltip);
+        ui->labelImmature->setVisible(false);
+        ui->labelImmatureText->setVisible(false);
+        return;
+    }
+
+    ui->labelBalance->setToolTip(m_default_balance_tooltip);
+    ui->labelUnconfirmed->setToolTip(m_default_unconfirmed_tooltip);
+    ui->labelTotal->setToolTip(m_default_total_tooltip);
+
     BitcoinUnit unit = walletModel->getOptionsModel()->getDisplayUnit();
     ui->labelBalance->setText(BitcoinUnits::formatWithPrivacy(unit, balances.balance, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy));
     ui->labelUnconfirmed->setText(BitcoinUnits::formatWithPrivacy(unit, balances.unconfirmed_balance, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy));
@@ -235,6 +263,10 @@ void OverviewPage::setWalletModel(WalletModel *model)
         // Keep up to date with wallet
         setBalance(model->getCachedBalance());
         connect(model, &WalletModel::balanceChanged, this, &OverviewPage::setBalance);
+        connect(model, &WalletModel::historyIncompleteChanged, this, &OverviewPage::updateHistoryRecoveryDisplay);
+        if (auto* recovery = model->getHistoryRecoveryController()) {
+            connect(recovery, &PrunedHistoryRecoveryController::stateChanged, this, &OverviewPage::updateHistoryRecoveryDisplay);
+        }
 
         connect(model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &OverviewPage::updateDisplayUnit);
     }
@@ -261,6 +293,13 @@ void OverviewPage::LimitTransactionRows()
         for (int i = 0; i < filter->rowCount(); ++i) {
             ui->listTransactions->setRowHidden(i, i >= NUM_ITEMS);
         }
+    }
+}
+
+void OverviewPage::updateHistoryRecoveryDisplay()
+{
+    if (walletModel && walletModel->getOptionsModel()) {
+        setBalance(walletModel->getCachedBalance());
     }
 }
 

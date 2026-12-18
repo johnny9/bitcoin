@@ -815,6 +815,7 @@ void BitcoinGUI::addWallet(WalletModel* walletModel)
         this->message(title, message, style);
     });
     connect(wallet_view, &WalletView::encryptionStatusChanged, this, &BitcoinGUI::updateWalletStatus);
+    connect(wallet_view, &WalletView::historyIncompleteChanged, this, &BitcoinGUI::updateWalletStatus);
     connect(wallet_view, &WalletView::incomingTransaction, this, &BitcoinGUI::incomingTransaction);
     connect(this, &BitcoinGUI::setPrivacy, wallet_view, &WalletView::setPrivacy);
     wallet_view->setPrivacy(isPrivacyModeActivated());
@@ -1041,6 +1042,10 @@ void BitcoinGUI::gotoReceiveCoinsPage()
 
 void BitcoinGUI::gotoSendCoinsPage(QString addr)
 {
+    if (walletFrame && walletFrame->currentWalletModel() && walletFrame->currentWalletModel()->isHistoryIncomplete()) {
+        gotoOverviewPage();
+        return;
+    }
     sendCoinsAction->setChecked(true);
     if (walletFrame) walletFrame->gotoSendCoinsPage(addr);
 }
@@ -1515,6 +1520,16 @@ void BitcoinGUI::updateWalletStatus()
     WalletModel * const walletModel = walletView->getWalletModel();
     setEncryptionStatus(walletModel->getEncryptionStatus());
     setHDStatus(walletModel->wallet().privateKeysDisabled(), walletModel->wallet().hdEnabled());
+
+    const bool history_incomplete{walletModel->isHistoryIncomplete()};
+    sendCoinsAction->setEnabled(!history_incomplete);
+    sendCoinsAction->setStatusTip(history_incomplete
+        ? tr("Sending is disabled until wallet history recovery completes")
+        : tr("Send coins to a Bitcoin address"));
+    sendCoinsAction->setToolTip(sendCoinsAction->statusTip());
+    if (history_incomplete && sendCoinsAction->isChecked()) {
+        gotoOverviewPage();
+    }
 }
 #endif // ENABLE_WALLET
 

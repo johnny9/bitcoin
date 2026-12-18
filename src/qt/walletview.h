@@ -8,11 +8,12 @@
 #include <consensus/amount.h>
 #include <qt/bitcoinunits.h>
 
-#include <QStackedWidget>
+#include <QWidget>
 
 class ClientModel;
 class OverviewPage;
 class PlatformStyle;
+class PrunedHistoryRecoveryBanner;
 class ReceiveCoinsDialog;
 class SendCoinsDialog;
 class SendCoinsRecipient;
@@ -23,6 +24,7 @@ class AddressBookPage;
 QT_BEGIN_NAMESPACE
 class QModelIndex;
 class QProgressDialog;
+class QStackedWidget;
 QT_END_NAMESPACE
 
 /*
@@ -31,7 +33,7 @@ QT_END_NAMESPACE
   It communicates with both the client and the wallet models to give the user an up-to-date view of the
   current core state.
 */
-class WalletView : public QStackedWidget
+class WalletView : public QWidget
 {
     Q_OBJECT
 
@@ -45,6 +47,9 @@ public:
     void setClientModel(ClientModel *clientModel);
     WalletModel* getWalletModel() const noexcept { return walletModel; }
 
+    int currentIndex() const;
+    void setCurrentIndex(int index);
+
     bool handlePaymentRequest(const SendCoinsRecipient& recipient);
 
     void showOutOfSyncWarning(bool fShow);
@@ -57,6 +62,9 @@ private:
     //! the list of transactions, address book and sending functionality.
     //!
     WalletModel* const walletModel;
+
+    PrunedHistoryRecoveryBanner* m_recovery_banner{nullptr};
+    QStackedWidget* m_page_stack{nullptr};
 
     OverviewPage *overviewPage;
     QWidget *transactionsPage;
@@ -118,6 +126,8 @@ Q_SIGNALS:
     void message(const QString &title, const QString &message, unsigned int style);
     /** Encryption status of wallet changed */
     void encryptionStatusChanged();
+    /** Pruned wallet history recovery completeness changed */
+    void historyIncompleteChanged(bool incomplete);
     /** Notify that a new transaction appeared */
     void incomingTransaction(const QString& date, BitcoinUnit unit, const CAmount& amount, const QString& type, const QString& address, const QString& label, const QString& walletName);
     /** Notify that the out of sync warning icon has been pressed */
