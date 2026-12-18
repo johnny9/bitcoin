@@ -1114,6 +1114,7 @@ RPCMethod gettransaction();
 RPCMethod abandontransaction();
 RPCMethod rescanblockchain();
 RPCMethod abortrescan();
+RPCMethod recoverprunedhistory();
 
 std::span<const CRPCCommand> GetWalletRPCCommands()
 {
@@ -1160,6 +1161,7 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &loadwallet},
         {"wallet", &lockunspent},
         {"wallet", &migratewallet},
+        {"hidden", &recoverprunedhistory},
         {"wallet", &rescanblockchain},
         {"wallet", &send},
         {"wallet", &sendmany},

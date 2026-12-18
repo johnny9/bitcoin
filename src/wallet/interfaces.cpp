@@ -24,6 +24,7 @@
 #include <wallet/export.h>
 #include <wallet/feebumper.h>
 #include <wallet/fees.h>
+#include <wallet/history_recovery.h>
 #include <wallet/imports.h>
 #include <wallet/load.h>
 #include <wallet/receive.h>
@@ -540,6 +541,27 @@ public:
         LOCK(m_wallet->cs_wallet);
         m_wallet->TopUpKeyPool();
         return ExportWatchOnlyWallet(*m_wallet, destination, m_context);
+    }
+
+    interfaces::HistoryRecoveryState getHistoryRecoveryState() override
+    {
+        return m_wallet->HistoryRecovery().GetState();
+    }
+    std::unique_ptr<Handler> handleHistoryRecoveryChanged(interfaces::HistoryRecoveryChangedFn fn) override
+    {
+        return MakeSignalHandler(m_wallet->HistoryRecovery().NotifyStateChanged.connect(std::move(fn)));
+    }
+    void startHistoryRecovery() override
+    {
+        m_wallet->HistoryRecovery().Start();
+    }
+    void retryHistoryRecovery() override
+    {
+        m_wallet->HistoryRecovery().Retry();
+    }
+    void cancelHistoryRecovery() override
+    {
+        m_wallet->HistoryRecovery().Cancel();
     }
 
     WalletContext& m_context;

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <core_io.h>
+#include <interfaces/wallet.h>
 #include <key_io.h>
 #include <policy/rbf.h>
 #include <primitives/transaction_identifier.h>
@@ -1076,6 +1077,95 @@ RPCMethod abortrescan()
     if (!pwallet->Scanner().IsScanning() || pwallet->Scanner().IsAborting()) return false;
     pwallet->Scanner().Abort();
     return true;
+},
+    };
+}
+
+RPCMethod recoverprunedhistory()
+{
+    return RPCMethod{"recoverprunedhistory",
+        "Recover historical wallet transactions on a pruned node using compact block filters\n"
+        "and ephemeral in-memory historical block fetches without writing blocks to disk.\n",
+        {
+            {"start_height", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Optional explicit starting block height (default: 0, ignoring wallet birth time)"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR, "outcome", "Recovery outcome (complete, disabled, retry, failed, cancelled)"},
+                {RPCResult::Type::STR, "phase", "Final recovery phase"},
+                {RPCResult::Type::NUM, "scanned_blocks", "Total compact block filter heights scanned"},
+                {RPCResult::Type::NUM, "total_blocks", "Total block filter heights planned across passes"},
+                {RPCResult::Type::NUM, "matched_blocks", "Candidate blocks matched by compact filters"},
+                {RPCResult::Type::NUM, "downloaded_blocks", "Pruned blocks fetched ephemerally from peers"},
+                {RPCResult::Type::NUM, "rescanned_blocks", "Candidate blocks scanned against the wallet"},
+                {RPCResult::Type::BOOL, "needs_unlock", "Whether recovery requires unlocking the wallet"},
+                {RPCResult::Type::STR, "error", "Error or status detail if not complete"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("recoverprunedhistory", "")
+            + HelpExampleRpc("recoverprunedhistory", "")
+        },
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+
+    std::optional<int> start_height;
+    if (!request.params[0].isNull()) {
+        const int h{request.params[0].getInt<int>()};
+        if (h < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "start_height must be non-negative");
+        }
+        start_height = h;
+    }
+
+    interfaces::HistoryRecoveryProgress last_progress;
+    const auto res{pwallet->Scanner().RecoverPrunedHistory(
+        [&last_progress](const interfaces::HistoryRecoveryProgress& progress) {
+            last_progress = progress;
+        },
+        start_height)};
+
+    auto outcome_name = [](interfaces::HistoryRecoveryOutcome outcome) -> std::string {
+        switch (outcome) {
+        case interfaces::HistoryRecoveryOutcome::Complete: return "complete";
+        case interfaces::HistoryRecoveryOutcome::Disabled: return "disabled";
+        case interfaces::HistoryRecoveryOutcome::Retry: return "retry";
+        case interfaces::HistoryRecoveryOutcome::Failed: return "failed";
+        case interfaces::HistoryRecoveryOutcome::Cancelled: return "cancelled";
+        }
+        return "failed";
+    };
+    auto phase_name = [](interfaces::HistoryRecoveryPhase phase) -> std::string {
+        switch (phase) {
+        case interfaces::HistoryRecoveryPhase::Checking: return "checking";
+        case interfaces::HistoryRecoveryPhase::WaitingForNode: return "waiting_for_node";
+        case interfaces::HistoryRecoveryPhase::WaitingForFilters: return "waiting_for_filters";
+        case interfaces::HistoryRecoveryPhase::WaitingForWallet: return "waiting_for_wallet";
+        case interfaces::HistoryRecoveryPhase::Scanning: return "scanning";
+        case interfaces::HistoryRecoveryPhase::Downloading: return "downloading";
+        case interfaces::HistoryRecoveryPhase::Rescanning: return "rescanning";
+        case interfaces::HistoryRecoveryPhase::Complete: return "complete";
+        case interfaces::HistoryRecoveryPhase::Disabled: return "disabled";
+        case interfaces::HistoryRecoveryPhase::Failed: return "failed";
+        case interfaces::HistoryRecoveryPhase::Cancelled: return "cancelled";
+        }
+        return "failed";
+    };
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("outcome", outcome_name(res.outcome));
+    response.pushKV("phase", phase_name(last_progress.phase));
+    response.pushKV("scanned_blocks", last_progress.scanned_blocks);
+    response.pushKV("total_blocks", last_progress.total_blocks);
+    response.pushKV("matched_blocks", last_progress.matched_blocks);
+    response.pushKV("downloaded_blocks", last_progress.downloaded_blocks);
+    response.pushKV("rescanned_blocks", last_progress.rescanned_blocks);
+    response.pushKV("needs_unlock", last_progress.needs_unlock);
+    response.pushKV("error", res.error);
+    return response;
 },
     };
 }

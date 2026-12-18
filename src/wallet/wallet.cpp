@@ -67,6 +67,7 @@
 #include <wallet/crypter.h>
 #include <wallet/db.h>
 #include <wallet/external_signer_scriptpubkeyman.h>
+#include <wallet/history_recovery.h>
 #include <wallet/scan.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/transaction.h>
@@ -182,6 +183,7 @@ bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet
 
     // Unregister with the validation interface which also drops shared pointers.
     wallet->DisconnectChainNotifications();
+    wallet->HistoryRecovery().Stop();
     {
         LOCK(context.wallets_mutex);
         std::vector<std::shared_ptr<CWallet>>::iterator i = std::find(context.wallets.begin(), context.wallets.end(), wallet);
@@ -486,18 +488,26 @@ CWallet::CWallet(interfaces::Chain* chain, const std::string& name, std::unique_
     : m_chain(chain),
       m_name(name),
       m_database(std::move(database)),
-      m_scanner(std::make_unique<ChainScanner>(*this))
+      m_scanner(std::make_unique<ChainScanner>(*this)),
+      m_history_recovery(std::make_unique<HistoryRecoveryController>(
+          [this](interfaces::HistoryRecoveryProgressFn on_progress) {
+              return m_scanner->RecoverPrunedHistory(std::move(on_progress));
+          },
+          [this] { m_scanner->Abort(); }))
 {
 }
 
 CWallet::~CWallet()
 {
+    m_history_recovery->Stop();
     // Should not have slots connected at this point.
     assert(NotifyUnload.empty());
 }
 
 ChainScanner& CWallet::Scanner() { return *m_scanner; }
 const ChainScanner& CWallet::Scanner() const { return *m_scanner; }
+HistoryRecoveryController& CWallet::HistoryRecovery() { return *m_history_recovery; }
+const HistoryRecoveryController& CWallet::HistoryRecovery() const { return *m_history_recovery; }
 
 /** @defgroup mapWallet
  *
@@ -1628,6 +1638,7 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
 void CWallet::updatedBlockTip()
 {
     m_best_block_time = GetTime();
+    m_history_recovery->NotifyBlockTip();
 }
 
 void CWallet::BlockUntilSyncedToCurrentChain() const {
@@ -3257,6 +3268,7 @@ bool CWallet::Unlock(const CKeyingMaterial& vMasterKeyIn)
         vMasterKey = vMasterKeyIn;
     }
     NotifyStatusChanged(this);
+    m_history_recovery->NotifyWalletUnlocked();
     return true;
 }
 

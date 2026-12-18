@@ -5,12 +5,17 @@
 #ifndef BITCOIN_WALLET_SCAN_H
 #define BITCOIN_WALLET_SCAN_H
 
+#include <interfaces/wallet.h>
+#include <sync.h>
 #include <uint256.h>
 #include <util/time.h>
 
 #include <atomic>
 #include <functional>
 #include <optional>
+
+class CBlock;
+struct CBlockLocator;
 
 namespace wallet {
 class CWallet;
@@ -59,6 +64,8 @@ private:
     CWallet& m_wallet;
 
     std::atomic<bool> m_abort{false};
+    Mutex m_abort_mutex;
+    std::function<void()> m_abort_wakeup GUARDED_BY(m_abort_mutex);
     std::atomic<bool> m_scanning{false};
     std::atomic<bool> m_scanning_with_passphrase{false};
     std::atomic<SteadyClock::time_point> m_scanning_start{SteadyClock::time_point{}};
@@ -81,6 +88,7 @@ private:
     bool ScanBlock(const uint256& block_hash, int block_height, bool save_progress);
     void UpdateProgress(const LoopState& state, double progress_current, int block_height);
     void UpdateTipIfChanged(LoopState& state);
+    void SetAbortWakeup(std::function<void()> wakeup) EXCLUSIVE_LOCKS_REQUIRED(!m_abort_mutex);
 
     //! Only WalletRescanReserver may reserve and release scans, so that
     //! reservations are always managed RAII-style.
@@ -91,12 +99,26 @@ private:
 public:
     explicit ChainScanner(CWallet& wallet) : m_wallet(wallet) {}
 
-    void Abort() { m_abort = true; }
+    void Abort() EXCLUSIVE_LOCKS_REQUIRED(!m_abort_mutex);
     bool IsAborting() const { return m_abort; }
     bool IsScanning() const { return m_scanning; }
     bool IsScanningWithPassphrase() const { return m_scanning_with_passphrase; }
     SteadyClock::duration ScanningDuration() const { return m_scanning ? SteadyClock::now() - m_scanning_start.load() : SteadyClock::duration{}; }
     double ScanningProgress() const { return m_scanning ? m_scanning_progress.load() : 0; }
+
+    /** Scan an already-loaded block directly without reading it from disk.
+     *  Sparse historical rescans must pass save_progress = false so the
+     *  wallet's persisted BESTBLOCK locator never moves backwards. */
+    bool ScanBlockData(const CBlock& block, const uint256& block_hash, int block_height,
+                       bool save_progress, const CBlockLocator* locator = nullptr);
+
+    /** Recover historical wallet transactions on a pruned node using compact
+     *  block filters and ephemeral in-memory block fetches. Ignores wallet
+     *  birth time by default unless start_height_override is explicitly set. */
+    interfaces::HistoryRecoveryResult RecoverPrunedHistory(
+        interfaces::HistoryRecoveryProgressFn on_progress,
+        std::optional<int> start_height_override = std::nullopt)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_abort_mutex);
 
     /** Scan active chain for relevant transactions after importing keys. Should
      * be called whenever new keys are added to the wallet, with the oldest key

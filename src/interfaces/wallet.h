@@ -60,6 +60,77 @@ struct WalletTxOut;
 struct WalletTxStatus;
 struct WalletMigrationResult;
 
+#define BITCOIN_WALLET_HAS_PRUNED_HISTORY_RECOVERY 1
+#define BITCOIN_WALLET_HAS_HISTORY_RECOVERY_CONTROLLER 1
+
+//! High-level phase reported during pruned compact-filter wallet history recovery.
+enum class HistoryRecoveryPhase {
+    Checking,
+    WaitingForNode,
+    WaitingForFilters,
+    WaitingForWallet,
+    Scanning,
+    Downloading,
+    Rescanning,
+    Complete,
+    Disabled,
+    Failed,
+    Cancelled,
+};
+
+//! Progress snapshot delivered during pruned wallet history recovery.
+struct HistoryRecoveryProgress {
+    HistoryRecoveryPhase phase{HistoryRecoveryPhase::Checking};
+    int current{0};
+    int total{0};
+    int scanned_blocks{0};
+    int total_blocks{0};
+    int matched_blocks{0};
+    int downloaded_blocks{0};
+    int rescanned_blocks{0};
+    std::string detail{};
+    bool needs_unlock{false};
+
+    bool operator==(const HistoryRecoveryProgress&) const = default;
+};
+
+//! Terminal outcome returned by ChainScanner::RecoverPrunedHistory.
+enum class HistoryRecoveryOutcome {
+    Complete,
+    Disabled,
+    Retry,
+    Failed,
+    Cancelled,
+};
+
+//! Result of ChainScanner::RecoverPrunedHistory.
+struct HistoryRecoveryResult {
+    HistoryRecoveryOutcome outcome{HistoryRecoveryOutcome::Failed};
+    std::string error{};
+};
+
+//! Full state snapshot of the wallet-owned pruned history recovery controller.
+struct HistoryRecoveryState {
+    HistoryRecoveryPhase phase{HistoryRecoveryPhase::Disabled};
+    int current{0};
+    int total{0};
+    int scanned_blocks{0};
+    int total_blocks{0};
+    int matched_blocks{0};
+    int downloaded_blocks{0};
+    int rescanned_blocks{0};
+    std::string error{};
+    bool started{false};
+    bool active{false};
+    bool incomplete{false};
+    bool needs_unlock{false};
+
+    bool operator==(const HistoryRecoveryState&) const = default;
+};
+
+using HistoryRecoveryProgressFn = std::function<void(const HistoryRecoveryProgress&)>;
+using HistoryRecoveryChangedFn = std::function<void(const HistoryRecoveryState&)>;
+
 //! Interface for accessing a wallet.
 class Wallet
 {
@@ -316,6 +387,21 @@ public:
 
     //! Export a watchonly wallet file. See CWallet::ExportWatchOnlyWallet
     virtual util::Result<std::string> exportWatchOnlyWallet(const fs::path& destination) = 0;
+
+    //! Return the current state of the wallet's pruned history recovery controller.
+    virtual HistoryRecoveryState getHistoryRecoveryState() = 0;
+
+    //! Register handler for state/progress updates from pruned history recovery.
+    virtual std::unique_ptr<Handler> handleHistoryRecoveryChanged(HistoryRecoveryChangedFn fn) = 0;
+
+    //! Start background pruned history recovery if not yet started.
+    virtual void startHistoryRecovery() = 0;
+
+    //! Retry pruned history recovery after an error, cancellation, or waiting state.
+    virtual void retryHistoryRecovery() = 0;
+
+    //! Cancel pruned history recovery and abort any in-flight scan/fetch.
+    virtual void cancelHistoryRecovery() = 0;
 };
 
 //! Wallet chain client that in addition to having chain client methods for

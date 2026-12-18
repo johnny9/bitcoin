@@ -86,6 +86,7 @@ struct bilingual_str;
 
 namespace wallet {
 class ChainScanner;
+class HistoryRecoveryController;
 struct WalletContext;
 
 //! Explicitly delete the wallet.
@@ -388,6 +389,7 @@ private:
     std::unique_ptr<WalletDatabase> m_database;
 
     std::unique_ptr<ChainScanner> m_scanner;
+    std::unique_ptr<HistoryRecoveryController> m_history_recovery;
 
     /**
      * The following is used to keep track of how far behind the wallet is
@@ -563,6 +565,8 @@ public:
 
     ChainScanner& Scanner();
     const ChainScanner& Scanner() const;
+    HistoryRecoveryController& HistoryRecovery();
+    const HistoryRecoveryController& HistoryRecovery() const;
 
     //! Upgrade DescriptorCaches
     void UpgradeDescriptorCache() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

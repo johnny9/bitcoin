@@ -10,6 +10,7 @@
 #include <primitives/transaction.h>
 #include <primitives/transaction_identifier.h>
 #include <script/sign.h>
+#include <uint256.h>
 #include <wallet/db.h>
 #include <wallet/walletutil.h>
 
@@ -68,6 +69,7 @@ extern const std::string DEFAULTKEY;
 extern const std::string DESTDATA;
 extern const std::string FLAGS;
 extern const std::string HDCHAIN;
+extern const std::string HISTORY_RECOVERY_CHECKPOINT;
 extern const std::string KEY;
 extern const std::string KEYMETA;
 extern const std::string LAST_DECRYPTED_FEATURES;
@@ -183,6 +185,36 @@ public:
     }
 };
 
+struct ManagerCheckpoint
+{
+    uint256 spkm_id;
+    int32_t range_end{-1};        //!< >= 0 for ranged DescriptorScriptPubKeyMan
+    std::string script_set_hash;  //!< Used for non-ranged script managers
+
+    SERIALIZE_METHODS(ManagerCheckpoint, obj)
+    {
+        READWRITE(obj.spkm_id, obj.range_end, obj.script_set_hash);
+    }
+
+    bool operator==(const ManagerCheckpoint&) const = default;
+};
+
+struct HistoryRecoveryCheckpoint
+{
+    static constexpr uint32_t CURRENT_VERSION{2};
+    uint32_t version{CURRENT_VERSION};
+    int height{-1};
+    uint256 block_hash;
+    std::vector<ManagerCheckpoint> managers;
+
+    SERIALIZE_METHODS(HistoryRecoveryCheckpoint, obj)
+    {
+        READWRITE(obj.version, obj.height, obj.block_hash, obj.managers);
+    }
+
+    bool operator==(const HistoryRecoveryCheckpoint&) const = default;
+};
+
 struct DbTxnListener
 {
     std::function<void()> on_commit, on_abort;
@@ -248,6 +280,10 @@ public:
 
     bool WriteBestBlock(const CBlockLocator& locator);
     bool ReadBestBlock(CBlockLocator& locator);
+
+    bool WriteHistoryRecoveryCheckpoint(const HistoryRecoveryCheckpoint& checkpoint);
+    bool ReadHistoryRecoveryCheckpoint(HistoryRecoveryCheckpoint& checkpoint);
+    bool EraseHistoryRecoveryCheckpoint();
 
     // Returns true if wallet stores encryption keys
     bool IsEncrypted();

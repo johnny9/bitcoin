@@ -40,6 +40,7 @@ const std::string DEFAULTKEY{"defaultkey"};
 const std::string DESTDATA{"destdata"};
 const std::string FLAGS{"flags"};
 const std::string HDCHAIN{"hdchain"};
+const std::string HISTORY_RECOVERY_CHECKPOINT{"historyrecoverycheckpoint"};
 const std::string KEYMETA{"keymeta"};
 const std::string KEY{"key"};
 const std::string LAST_DECRYPTED_FEATURES{"lastdecryptedfeatures"};
@@ -196,6 +197,21 @@ bool WalletBatch::ReadBestBlock(CBlockLocator& locator)
 {
     if (m_batch->Read(DBKeys::BESTBLOCK, locator) && !locator.vHave.empty()) return true;
     return m_batch->Read(DBKeys::BESTBLOCK_NOMERKLE, locator);
+}
+
+bool WalletBatch::WriteHistoryRecoveryCheckpoint(const HistoryRecoveryCheckpoint& checkpoint)
+{
+    return WriteIC(DBKeys::HISTORY_RECOVERY_CHECKPOINT, checkpoint);
+}
+
+bool WalletBatch::ReadHistoryRecoveryCheckpoint(HistoryRecoveryCheckpoint& checkpoint)
+{
+    return m_batch->Read(DBKeys::HISTORY_RECOVERY_CHECKPOINT, checkpoint);
+}
+
+bool WalletBatch::EraseHistoryRecoveryCheckpoint()
+{
+    return EraseIC(DBKeys::HISTORY_RECOVERY_CHECKPOINT);
 }
 
 bool WalletBatch::IsEncrypted()
